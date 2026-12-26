@@ -24,7 +24,9 @@ from stock_platform.analytics.scanner.universe_scanner import (
     load_universe,
 )
 from stock_platform.analytics.scanner.watchlist import add_symbols_to_watchlist
+from stock_platform.analytics.session_bars import load_grid
 from stock_platform.analytics.technicals import add_technical_indicators
+from stock_platform.config import get_settings
 from stock_platform.data.repositories import fetch_price_daily
 from stock_platform.db import get_session
 from stock_platform.ui.components.common import (
@@ -73,7 +75,7 @@ def _quality_views(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
     """Split scanner rows into practical review buckets."""
     if frame.empty:
         return {
-            "Clean setups": frame,
+            "Passed at scan": frame,
             "Needs review": frame,
             "Do not trust": frame,
             "All rows": frame,
@@ -89,7 +91,7 @@ def _quality_views(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
     needs_review = ~is_clean & ~is_untrusted
 
     return {
-        "Clean setups": frame[is_clean].copy(),
+        "Passed at scan": frame[is_clean].copy(),
         "Needs review": frame[needs_review].copy(),
         "Do not trust": frame[is_untrusted].copy(),
         "All rows": frame.copy(),
@@ -98,11 +100,11 @@ def _quality_views(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
 
 def _source_counts(frame: pd.DataFrame) -> tuple[int, int, int]:
     sources = frame.get("data_source", pd.Series("", index=frame.index)).fillna("").astype(str)
-    kite_rows = int(sources.str.lower().eq("kite").sum())
+    selected_rows = int(sources.str.lower().eq(get_settings().daily_source).sum())
     fallback_rows = int(_has_text(frame, "provider_fallback_reason").sum())
     freshness = frame.get("data_freshness", pd.Series("", index=frame.index))
     stale_rows = int(freshness.fillna("").astype(str).str.strip().eq("").sum())
-    return kite_rows, fallback_rows, stale_rows
+    return selected_rows, fallback_rows, stale_rows
 
 
 def _render_result_tab(frame: pd.DataFrame, columns: list[str], *, key: str) -> None:
@@ -156,7 +158,7 @@ def _strategy_invalidations(result) -> list[str]:
             "Data trust is not clean; verify source freshness before using this signal."
         )
     if result.provider_fallback_reason:
-        invalidations.append("Provider fallback was used; compare the latest candle with Kite/NSE.")
+        invalidations.append("Check the source change and verify the latest candle in Data Health.")
     return invalidations[:5] or [
         "No rule-level invalidation is mapped yet; verify chart structure manually."
     ]
@@ -210,11 +212,12 @@ def _watchlist_tags_for_result(result) -> str:
     return ", ".join(tags)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def _load_strategy_chart_data(symbol: str) -> tuple[pd.DataFrame, pd.DataFrame, str, str]:
     with get_session() as session:
         raw_frame = fetch_price_daily(session, symbol)
-    price_frame, source_label, source_warning = prepare_persisted_price_frame(raw_frame)
+    price_frame, source_label, source_warning = prepare_persisted_price_frame(
+        raw_frame, grid=load_grid()
+    )
     if price_frame.empty:
         return price_frame, pd.DataFrame(), source_label, source_warning
     technical_frame = add_technical_indicators(price_frame)
@@ -223,14 +226,11 @@ def _load_strategy_chart_data(symbol: str) -> tuple[pd.DataFrame, pd.DataFrame, 
 
 render_page_shell(
     "Strategy Scanner",
-    "Read-only swing-trading research setups from saved EOD data. Research aid only.",
+    "Search saved daily prices for historical setups. Confidence measures a rule match, not the probability of a gain.",
 )
-
 st.caption(
-    "This page scans locally persisted daily OHLCV. Run the EOD refresh from Data Health "
-    "when data is stale. No trading, portfolio, holdings, funds, or order APIs are used."
+    "Check the saved dates in Data Health first. A scan saves its results locally and does not place orders."
 )
-
 universes = list_available_universes()
 if not universes:
     st.warning("No universes configured. Add lists to config/universes.yaml.")
@@ -260,7 +260,14 @@ with top[1]:
 with top[2]:
     min_confidence = st.slider("Min confidence", 0, 90, 60, 5)
 with top[3]:
-    min_rr = st.slider("Min R/R", 0.0, 5.0, 1.5, 0.5)
+    min_rr = st.slider(
+        "Min reward / risk",
+        0.0,
+        5.0,
+        1.5,
+        0.5,
+        help="1.5 means ₹1.50 of potential reward per ₹1 of risk.",
+    )
 
 if universe_error:
     st.warning(universe_error)
@@ -307,7 +314,8 @@ if run_scan:
             f"{len(scan_symbols)} symbol(s)."
         ),
     )
-    st.success(
+    notify = st.success if summary.scanned_symbols else st.warning
+    notify(
         f"Saved strategy scan #{run_id}: {len(summary.results)} setup(s), "
         f"{summary.failed_symbols} data action(s)."
     )
@@ -334,15 +342,22 @@ st.caption(
 )
 
 frame = strategy_scan_storage_to_frame(latest_run)
-if frame.empty:
-    st.info("No strategy setups matched the first MVP rules in this saved data.")
+st.caption(
+    "Saved strategy results are historical. Confidence and quality describe the original rules, without current coverage verification."
+)
+if not latest_run.scanned_symbols:
+    st.warning(
+        "No symbols could be evaluated. Check the data actions below and refresh eligible history."
+    )
+elif frame.empty:
+    st.info("No strategy setups matched the selected rules in this saved data.")
 else:
     summary_cards = summarize_strategy_scan_frame(frame)
     st.subheader("Scan Summary")
     card_row_1 = st.columns(4)
     card_row_1[0].metric("Total setups", summary_cards.total_setups)
     card_row_1[1].metric("Unique symbols", summary_cards.unique_symbols)
-    card_row_1[2].metric("Clean setups", summary_cards.clean_setups)
+    card_row_1[2].metric("Passed at scan", summary_cards.clean_setups)
     card_row_1[3].metric("Needs review", summary_cards.warning_setups)
 
     card_row_2 = st.columns(4)
@@ -352,8 +367,8 @@ else:
     card_row_2[3].metric("Top strategy rows", summary_cards.top_strategy_count)
 
     source_card_row = st.columns(4)
-    all_kite, all_fallback, all_stale = _source_counts(frame)
-    source_card_row[0].metric("Kite sourced", all_kite)
+    all_selected, all_fallback, all_stale = _source_counts(frame)
+    source_card_row[0].metric(f"From {get_settings().daily_source}", all_selected)
     source_card_row[1].metric("Fallback warnings", all_fallback)
     source_card_row[2].metric("Missing freshness", all_stale)
     source_types = frame.get("data_source", pd.Series(dtype="object")).dropna().nunique()
@@ -442,24 +457,24 @@ else:
     default_cols = [column for column in DEFAULT_STRATEGY_SCAN_COLUMNS if column in filtered]
     st.subheader("Strategy Results")
     st.caption(
-        "Clean setups require Good data, liquidity Pass, and no provider fallback warning. "
+        "Passed at scan require Good data, liquidity Pass, and no provider fallback warning. "
         "Other rows stay visible for audit, but should be reviewed more cautiously."
     )
     quality_views = _quality_views(filtered)
-    clean_view = quality_views["Clean setups"]
+    clean_view = quality_views["Passed at scan"]
     review_view = quality_views["Needs review"]
     untrusted_view = quality_views["Do not trust"]
     all_view = quality_views["All rows"]
 
     quality_cards = st.columns(4)
-    quality_cards[0].metric("Clean after filters", len(clean_view))
+    quality_cards[0].metric("Passed at scan after filters", len(clean_view))
     quality_cards[1].metric("Needs review", len(review_view))
     quality_cards[2].metric("Do not trust", len(untrusted_view))
     quality_cards[3].metric("All filtered rows", len(all_view))
 
     tab_clean, tab_review, tab_untrusted, tab_all = st.tabs(
         [
-            f"Clean setups ({len(clean_view)})",
+            f"Passed at scan ({len(clean_view)})",
             f"Needs review ({len(review_view)})",
             f"Do not trust ({len(untrusted_view)})",
             f"All rows ({len(all_view)})",
@@ -544,6 +559,8 @@ else:
             selected_result.symbol
         )
         if price_frame.empty:
+            if source_warning:
+                st.warning(source_warning)
             st.info("No persisted OHLCV is available for this setup yet. Run EOD refresh first.")
         else:
             if source_warning:
@@ -589,7 +606,7 @@ else:
 
 errors = strategy_scan_errors(latest_run)
 if errors:
-    with st.expander("Data actions and skipped symbols", expanded=False):
+    with st.expander("Data actions and skipped symbols", expanded=not latest_run.scanned_symbols):
         error_frame = pd.DataFrame(
             [{"symbol": symbol, "note": note} for symbol, note in errors.items()]
         )

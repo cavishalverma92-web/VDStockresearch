@@ -7,21 +7,17 @@ annual/quarterly fundamentals tables used by provider refresh jobs.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from math import isfinite
+from typing import TYPE_CHECKING
 
 import pandas as pd
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
-from stock_platform.data.repositories import (
-    FundamentalsUpsertSummary,
-    upsert_fundamentals_annual,
-    upsert_fundamentals_quarterly,
-)
-from stock_platform.data.validators import (
-    validate_annual_fundamentals,
-    validate_quarterly_fundamentals,
-)
+if TYPE_CHECKING:
+    from stock_platform.data.repositories import FundamentalsUpsertSummary
 from stock_platform.db import create_all_tables, get_engine, get_session
 from stock_platform.db.models import StockUniverse
 
@@ -49,7 +45,6 @@ _COLUMN_ALIASES = {
     "gross_profit": "gross_profit",
     "operating_profit": "ebitda",
     "ebitda": "ebitda",
-    "profit_before_tax": "ebit",
     "ebit": "ebit",
     "net_profit": "net_income",
     "pat": "net_income",
@@ -73,7 +68,6 @@ _COLUMN_ALIASES = {
     "reserves": "retained_earnings",
     "retained_earnings": "retained_earnings",
     "shares_outstanding": "shares_outstanding",
-    "equity_capital": "shares_outstanding",
     "market_cap": "market_cap",
     "enterprise_value": "enterprise_value",
 }
@@ -134,22 +128,45 @@ def normalize_manual_fundamentals_frame(
     *,
     statement_type: str,
     source: str,
-    values_in_crores: bool = True,
+    values_in_crores: bool | None = None,
+    share_unit: str | None = None,
 ) -> pd.DataFrame:
     """Normalize a user-provided fundamentals table into repository columns."""
     if frame is None or frame.empty:
         return pd.DataFrame()
 
     normalized_type = _normalize_statement_type(statement_type)
-    working = frame.copy()
+    working = frame.copy().reset_index(drop=True)
+    for label in frame.columns:
+        header = str(label).strip().lower().replace("_", " ")
+        if re.search(r"\b(?:cr|crores?|lakhs?|millions?|billions?|usd)\b|[%$]", header):
+            raise ValueError("Use unit-free columns and explicit file units.")
+        if re.search(r"\b(?:rs|inr)\b|\u20b9", header) and (
+            values_in_crores or not (header.endswith("(rs)") or header.endswith("in rs"))
+        ):
+            raise ValueError("Conflicting or unsupported amount header.")
+
     working.columns = [_normalize_column_name(column) for column in working.columns]
     working = working.rename(columns={c: _COLUMN_ALIASES.get(c, c) for c in working.columns})
-    working = working.loc[:, ~working.columns.duplicated()].copy()
+    if not source.strip() or working.columns.has_duplicates:
+        raise ValueError("Supply a source and unique, unambiguous columns.")
+    if {"profit_before_tax", "pbt", "equity_capital"} & set(working):
+        raise ValueError("Use explicit EBIT and shares outstanding. Remove PBT and equity capital.")
+    if type(values_in_crores) is not bool or (
+        "currency" in working and not working.currency.eq("INR").all()
+    ):
+        raise ValueError("Select INR or INR crore explicitly.")
+    if "shares_outstanding" in working and share_unit not in ("shares", "crore shares"):
+        raise ValueError("Specify shares or crore shares.")
 
     if "symbol" in working.columns:
         working["symbol"] = working["symbol"].map(_normalize_symbol)
     if "currency" not in working.columns:
         working["currency"] = "INR"
+    if "source" in working:
+        supplied = working.source.fillna("").astype(str).str.strip()
+        if (~supplied.isin(["", source.strip()])).any():
+            raise ValueError("Statement source conflicts with the selected source.")
     working["source"] = source
 
     if "fiscal_year" in working.columns:
@@ -163,11 +180,29 @@ def normalize_manual_fundamentals_frame(
     if "period_end" in working.columns:
         working["period_end"] = pd.to_datetime(working["period_end"], errors="coerce").dt.date
 
+    invalid = {}
     for column in _NUMERIC_COLUMNS.intersection(working.columns):
-        numeric = working[column].map(_clean_number)
-        if values_in_crores and column in _CRORE_AMOUNT_COLUMNS:
+        raw = working[column]
+        if raw.astype(str).str.contains(r"(?i)cr\.?$|crore|lakh|million|%", regex=True).any():
+            raise ValueError("Use numeric values and explicit file-level units.")
+        numeric = raw.map(_clean_number).astype(float)
+        present = raw.notna() & ~raw.astype(str).str.strip().isin(["", "-", "--"])
+        if (
+            values_in_crores
+            and column in _CRORE_AMOUNT_COLUMNS
+            and raw.astype(str).str.contains(r"(?i)rs\.?|inr|\u20b9").any()
+        ):
+            raise ValueError("Rupee values conflict with crore units.")
+
+        if (values_in_crores and column in _CRORE_AMOUNT_COLUMNS) or (
+            column == "shares_outstanding" and share_unit == "crore shares"
+        ):
             numeric = numeric * 10_000_000
-        working[column] = numeric
+        bad = present & ~numeric.map(isfinite)
+        for idx in working.index[bad]:
+            invalid.setdefault(idx, []).append(column)
+        working[column] = numeric.mask(bad)
+    working.attrs["invalid_numbers"] = invalid
 
     required = ["symbol", "fiscal_year", "source"]
     if normalized_type == QUARTERLY:
@@ -184,16 +219,37 @@ def preview_manual_fundamentals_import(
     *,
     statement_type: str,
     source: str,
-    values_in_crores: bool = True,
+    values_in_crores: bool | None = None,
+    share_unit: str | None = None,
 ) -> ManualFundamentalsImportPreview:
     """Normalize and validate a user-provided fundamentals frame."""
     normalized_type = _normalize_statement_type(statement_type)
-    normalized = normalize_manual_fundamentals_frame(
-        frame,
-        statement_type=normalized_type,
-        source=source,
-        values_in_crores=values_in_crores,
+    from stock_platform.data.validators import (
+        validate_annual_fundamentals,
+        validate_quarterly_fundamentals,
     )
+
+    try:
+        normalized = normalize_manual_fundamentals_frame(
+            frame,
+            statement_type=normalized_type,
+            source=source,
+            values_in_crores=values_in_crores,
+            share_unit=share_unit,
+        )
+    except (TypeError, ValueError, OverflowError):
+        return ManualFundamentalsImportPreview(
+            normalized_type,
+            source,
+            len(frame),
+            0,
+            pd.DataFrame(),
+            {
+                "file": [
+                    "Check explicit amount and share units, source, fiscal periods and column labels. PBT and equity capital are unsupported."
+                ]
+            },
+        )
     errors: dict[str, list[str]] = {}
     warnings: dict[str, list[str]] = {}
     if normalized.empty:
@@ -212,6 +268,14 @@ def preview_manual_fundamentals_import(
         )
         if report.errors:
             errors[symbol] = report.errors
+        invalid = normalized.attrs.get("invalid_numbers", {})
+        for idx in group.index:
+            if idx in invalid:
+                errors.setdefault(symbol, []).append(
+                    f"Invalid or nonfinite number at data row {idx + 1} in {', '.join(invalid[idx])}."
+                )
+        if normalized_type == QUARTERLY and not group.fiscal_quarter.isin([1, 2, 3, 4]).all():
+            errors.setdefault(symbol, []).append("Quarter must be 1 to 4.")
         if report.warnings:
             warnings[symbol] = report.warnings
 
@@ -231,29 +295,32 @@ def import_manual_fundamentals(
     *,
     statement_type: str,
     source: str = "manual_screener_export",
-    values_in_crores: bool = True,
+    values_in_crores: bool | None = None,
+    share_unit: str | None = None,
     allow_partial: bool = False,
     dry_run: bool = True,
     engine: Engine | None = None,
 ) -> ManualFundamentalsImportResult:
     """Validate and optionally write manual fundamentals rows to the database."""
-    active_engine = engine or get_engine()
-    create_all_tables(active_engine)
     preview = preview_manual_fundamentals_import(
         frame,
         statement_type=statement_type,
         source=source,
         values_in_crores=values_in_crores,
+        share_unit=share_unit,
     )
-    if preview.errors and not allow_partial:
+    if "file" in preview.errors or (preview.errors and not allow_partial):
         return ManualFundamentalsImportResult(preview, 0, 0, preview.rows, dry_run=dry_run)
-    if dry_run:
-        return ManualFundamentalsImportResult(preview, 0, 0, 0, dry_run=True)
+    rejected = int(preview.normalized_frame.symbol.isin(preview.errors).sum())
+    if dry_run or rejected == preview.rows:
+        return ManualFundamentalsImportResult(preview, 0, 0, rejected, dry_run=dry_run)
+    active_engine = engine or get_engine()
+    create_all_tables(active_engine)
 
     inserted = updated = skipped = 0
     with get_session(active_engine) as session:
         for symbol, group in _groups_by_symbol(preview.normalized_frame):
-            if symbol in preview.errors and not allow_partial:
+            if symbol in preview.errors:
                 skipped += len(group)
                 continue
             _ensure_stock_universe_symbol(session, symbol)
@@ -285,6 +352,11 @@ def _upsert_group(
     statement_type: str,
     source: str,
 ) -> FundamentalsUpsertSummary:
+    from stock_platform.data.repositories import (
+        upsert_fundamentals_annual,
+        upsert_fundamentals_quarterly,
+    )
+
     if statement_type == ANNUAL:
         return upsert_fundamentals_annual(session, symbol, group, source=source)
     return upsert_fundamentals_quarterly(session, symbol, group, source=source)
@@ -319,6 +391,8 @@ def _normalize_statement_type(value: str) -> str:
 
 
 def _normalize_symbol(value: object) -> str:
+    if pd.isna(value):
+        return ""
     symbol = str(value or "").strip().upper()
     if not symbol:
         return ""
@@ -349,17 +423,17 @@ def _clean_number(value: object) -> float | None:
     if not text or text in {"-", "--"}:
         return None
     multiplier = -1 if text.startswith("(") and text.endswith(")") else 1
-    text = (
-        text.strip("()")
-        .replace(",", "")
-        .replace("INR", "")
-        .replace("Rs.", "")
-        .replace("Rs", "")
-        .replace("Cr.", "")
-        .replace("%", "")
-        .strip()
-    )
+    if multiplier == -1:
+        text = text[1:-1].strip()
+    text = re.sub(r"^(?:inr|rs\.?)\s*", "", text, flags=re.I)
+    if "," in text and not re.fullmatch(
+        r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?", text
+    ):
+        return None
+    text = text.replace(",", "")
     try:
+        if "_" in text or (multiplier == -1 and text.startswith(("+", "-"))):
+            return None
         return float(text) * multiplier
     except ValueError:
         return None

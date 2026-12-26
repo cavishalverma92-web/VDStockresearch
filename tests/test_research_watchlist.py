@@ -41,7 +41,7 @@ def test_add_symbols_to_watchlist_creates_unique_rows() -> None:
     assert all(row.active for row in rows)
 
 
-def test_add_symbols_to_watchlist_updates_existing_row() -> None:
+def test_add_updates_scan_reference_but_preserves_review() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
 
@@ -52,7 +52,13 @@ def test_add_symbols_to_watchlist_updates_existing_row() -> None:
 
     assert len(rows) == 1
     assert rows[0].source_run_id == 2
-    assert rows[0].reason == "Second"
+    assert rows[0].reason == "First"
+    update_watchlist_reviews(
+        [dict(symbol="RELIANCE.NS", reason="Edited", review_status="avoid")], engine=engine
+    )
+    add_symbols_to_watchlist(["RELIANCE.NS"], reason="Another scan", engine=engine)
+    saved = fetch_watchlist_items(engine=engine)[0]
+    assert (saved.review_status, saved.reason) == ("avoid", "Edited")
 
 
 def test_add_symbols_to_watchlist_saves_review_tags_and_notes() -> None:

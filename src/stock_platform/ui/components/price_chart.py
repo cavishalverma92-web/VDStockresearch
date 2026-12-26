@@ -267,11 +267,11 @@ def build_price_chart(
     subtitle = " | ".join(title_parts)
 
     fig.update_layout(
-        title=dict(text=f"{symbol}<br><sup>{subtitle}</sup>", x=0.01),
+        title=dict(text=f"{symbol}<br><sup>{subtitle}</sup>", x=0.01, y=0.99, yanchor="top"),
         height=620 if show_volume else 520,
-        margin=dict(l=8, r=8, t=72, b=28),
+        margin=dict(l=8, r=8, t=96, b=76),
         hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        legend=dict(orientation="h", yanchor="top", y=-0.1, xanchor="left", x=0),
         template="plotly_white",
     )
     fig.update_xaxes(
@@ -288,5 +288,5 @@ def build_price_chart(
         row=1,
         col=1,
     )
-    fig.update_yaxes(title_text="Price", row=1, col=1, fixedrange=False)
+    fig.update_yaxes(title_text="Price (₹)", row=1, col=1, fixedrange=False)
     return fig

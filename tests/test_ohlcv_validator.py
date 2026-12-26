@@ -6,7 +6,7 @@ Run with:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -15,7 +15,7 @@ from stock_platform.data.validators import OHLCVValidationError, validate_ohlcv
 
 
 def _valid_df(n: int = 30) -> pd.DataFrame:
-    idx = pd.date_range(end=datetime.utcnow().date() - timedelta(days=1), periods=n, freq="B")
+    idx = pd.date_range(end=datetime.now(UTC).date() - timedelta(days=1), periods=n, freq="B")
     df = pd.DataFrame(
         {
             "open": 100.0,

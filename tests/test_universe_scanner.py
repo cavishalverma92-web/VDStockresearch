@@ -156,6 +156,7 @@ def _make_synthetic_ohlcv(days: int = 300, base: float = 100.0) -> pd.DataFrame:
     low = close - rng.uniform(0.5, 2.0, days)
     return pd.DataFrame(
         {
+            "source": "kite",
             "open": close - 0.5,
             "high": high,
             "low": low,
@@ -275,3 +276,34 @@ def test_scan_universe_loads_named_universe(mock_provider_cls):
 
     assert len(results) == 2
     mock_load.assert_called_once_with("nifty_50")
+
+
+@pytest.fixture(autouse=True)
+def confirmed_sessions(monkeypatch):
+    from stock_platform.analytics.session_bars import SessionGrid
+
+    days = tuple(pd.bdate_range(end=date.today(), periods=500, freq="B").date)
+    symbols = ["A.NS", "B.NS", "C.NS"]
+    grid = SessionGrid(
+        days,
+        days[-1],
+        {s: {"kite": "raw", "yfinance": "raw"} for s in symbols},
+        {s: {} for s in symbols},
+        "kite",
+    )
+    monkeypatch.setattr("stock_platform.analytics.scanner.universe_scanner.load_grid", lambda: grid)
+    return grid
+
+
+def test_legacy_technical_and_audit_number():
+    from types import SimpleNamespace
+
+    from stock_platform.scoring import score_stock
+
+    score = score_stock(
+        symbol="A.NS",
+        fundamentals=None,
+        technicals=dict(rsi_14=60, close=100, ema_50=95, ema_200=90, relative_volume=2),
+        signals=[SimpleNamespace(active=True, name=str(i)) for i in range(5)],
+    )
+    assert score.sub_scores["technicals"] == 92.5 and score.score == 62.8

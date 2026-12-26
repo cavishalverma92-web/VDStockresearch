@@ -47,6 +47,12 @@ def score_stock(
     weights: Mapping[str, Any] | None = None,
 ) -> CompositeScore:
     """Build an explainable composite score from available MVP inputs."""
+    from stock_platform.analytics.fundamentals.eligibility import approved_accounts
+
+    if not approved_accounts(fundamentals):
+        fundamentals = None
+    if not approved_accounts(banking_fundamentals):
+        banking_fundamentals = None
     config = dict(weights or get_scoring_weights())
     bucket_weights = _normalise_weights(config.get("buckets", {}))
     missing: list[str] = []
@@ -122,7 +128,22 @@ def _fundamentals_score(
     parts.append(
         _scale(_first_num(row, ["revenue_growth_pct_sector_rank", "revenue_growth_pct"]), 0, 100)
     )
-    if financial_sector:
+    industry = " ".join(str(row.get("industry", "")).casefold().replace("-", " ").split())
+    if financial_sector and industry in {
+        "bank",
+        "banks",
+        "banking",
+        "private sector bank",
+        "public sector bank",
+        "private sector banks",
+        "public sector banks",
+        "banks private sector",
+        "banks public sector",
+        "small finance bank",
+        "small finance banks",
+        "banks regional",
+        "banks diversified",
+    }:
         banking_score = _banking_metrics_score(banking_row, reasons, risks, missing)
         if banking_score is not None:
             parts.append(banking_score)
@@ -267,9 +288,32 @@ def _technicals_score(
     risks: list[str],
     missing: list[str],
 ) -> float:
-    parts: list[float] = []
-    active = [signal for signal in signals if signal.active]
-    parts.append(min(100.0, 40.0 + len(active) * 12.0))
+    parts = technical_components(row, signals, reasons, risks, missing)
+    return sum(parts.values()) / len(parts)
+
+
+def technical_weight() -> float:
+    """Use exactly the same normalized weight as the composite."""
+    return _normalise_weights(get_scoring_weights().get("buckets", {}))["technicals"]
+
+
+def technical_components(
+    row: Mapping[str, Any] | pd.Series | None,
+    signals: list[SignalResult],
+    reasons: list[str],
+    risks: list[str],
+    missing: list[str],
+) -> dict[str, float]:
+    """Unrounded inputs to the technical average, in scoring order."""
+    parts: dict[str, float] = {}
+    active = [
+        signal
+        for signal in signals
+        if signal.active and getattr(signal, "strength", None) != "bearish"
+    ]
+    if any(s.active and getattr(s, "strength", None) == "bearish" for s in signals):
+        risks.append("Bearish 50/200 crossover excluded from positive signal counts.")
+    parts["Signals"] = min(100.0, 40.0 + len(active) * 12.0)
 
     if active:
         reasons.append(
@@ -282,7 +326,7 @@ def _technicals_score(
     if rsi is None:
         missing.append("RSI")
     else:
-        parts.append(_rsi_score(rsi))
+        parts["Momentum"] = _rsi_score(rsi)
 
     close = _num(_get(row, "close"))
     ema_50 = _num(_get(row, "ema_50"))
@@ -290,19 +334,19 @@ def _technicals_score(
     if close is None or ema_50 is None or ema_200 is None:
         missing.append("moving average context")
     elif close > ema_50 > ema_200:
-        parts.append(85.0)
+        parts["Trend"] = 85.0
         reasons.append("Price is above 50 EMA and 200 EMA.")
     elif close > ema_200:
-        parts.append(65.0)
+        parts["Trend"] = 65.0
     else:
-        parts.append(35.0)
+        parts["Trend"] = 35.0
         risks.append("Price is below long-term moving-average support.")
 
     rel_volume = _num(_get(row, "relative_volume"))
     if rel_volume is not None:
-        parts.append(_scale(rel_volume, 0.5, 2.0))
+        parts["Volume"] = _scale(rel_volume, 0.5, 2.0)
 
-    return sum(parts) / len(parts) if parts else 50.0
+    return parts
 
 
 def _flows_score(

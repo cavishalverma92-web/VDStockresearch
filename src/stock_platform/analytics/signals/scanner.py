@@ -28,6 +28,10 @@ class SignalResult:
     confidence: float | None = None
     data_used: tuple[str, ...] = ()
 
+    @property
+    def bullish(self) -> bool:
+        return self.active and self.strength != "bearish"
+
 
 def scan_technical_signals(
     frame: pd.DataFrame,
@@ -58,6 +62,7 @@ def _ema_200_pullback(row: pd.Series, cfg: dict[str, Any]) -> SignalResult:
     rsi_low = float(cfg.get("rsi_low", 40))
     rsi_high = float(cfg.get("rsi_high", 50))
     distance_pct = _pct_distance(row.get("close"), row.get("ema_200"))
+    distance = "unavailable" if pd.isna(distance_pct) else f"{distance_pct:.1f}%"
     active = (
         _all_present(row, ["close", "ema_200", "rsi_14"])
         and row["close"] > row["ema_200"]
@@ -68,7 +73,7 @@ def _ema_200_pullback(row: pd.Series, cfg: dict[str, Any]) -> SignalResult:
         SignalResult(
             name="200 EMA Pullback",
             active=bool(active),
-            detail=f"Close is {distance_pct:.1f}% from 200 EMA; RSI is {_fmt(row.get('rsi_14'))}.",
+            detail=f"Distance from 200 EMA {distance}, RSI {_fmt(row.get('rsi_14'))}.",
             strength="trend",
             data_used=("close", "ema_200", "rsi_14", "atr_14"),
         ),
@@ -87,7 +92,7 @@ def _rsi_60_momentum(row: pd.Series, cfg: dict[str, Any]) -> SignalResult:
         SignalResult(
             name="RSI 60 Momentum",
             active=bool(active),
-            detail=f"RSI is {_fmt(row.get('rsi_14'))}; close is above 50 EMA.",
+            detail=f"RSI {_fmt(row.get('rsi_14'))}, close {_fmt(row.get('close'))} vs 50 EMA {_fmt(row.get('ema_50'))}.",
             strength="momentum",
             data_used=("close", "ema_50", "rsi_14", "macd", "atr_14"),
         ),
@@ -99,7 +104,17 @@ def _breakout_with_volume(df: pd.DataFrame, cfg: dict[str, Any]) -> SignalResult
     lookback = int(cfg.get("lookback_days_for_high", 252))
     volume_multiple = float(cfg.get("volume_multiple", 2.0))
     latest = df.iloc[-1]
-    prior_high = df["high"].iloc[:-1].tail(lookback).max()
+    if len(df) - 1 < lookback:
+        lookback = min(lookback, int(cfg.get("shorter_lookback_days", 120)))
+    history = df["high"].iloc[:-1].tail(lookback)
+    if lookback <= 0 or history.count() != lookback:
+        return SignalResult(
+            "Breakout With Volume",
+            False,
+            f"Insufficient history. Need {lookback} prior sessions, have {history.count()}.",
+            "breakout",
+        )
+    prior_high = history.max()
     active = (
         pd.notna(prior_high)
         and _all_present(latest, ["close", "relative_volume"])
@@ -111,7 +126,7 @@ def _breakout_with_volume(df: pd.DataFrame, cfg: dict[str, Any]) -> SignalResult
             name="Breakout With Volume",
             active=bool(active),
             detail=(
-                f"Close {_fmt(latest.get('close'))} vs prior high {_fmt(prior_high)}; "
+                f"Close {_fmt(latest.get('close'))} vs {lookback}-session prior high {_fmt(prior_high)}; "
                 f"relative volume {_fmt(latest.get('relative_volume'))}x."
             ),
             strength="breakout",
@@ -205,11 +220,17 @@ def _golden_death_cross(latest: pd.Series, previous: pd.Series) -> SignalResult:
     if golden:
         detail = "50 SMA crossed above 200 SMA on the latest bar."
     elif death:
-        detail = "50 SMA crossed below 200 SMA on the latest bar."
+        return SignalResult(
+            "Golden/Death Cross",
+            True,
+            "50 SMA crossed below 200 SMA on the latest bar.",
+            "bearish",
+            data_used=("sma_50", "sma_200"),
+        )
     return _with_trade_plan(
         SignalResult(
             "Golden/Death Cross",
-            bool(golden or death),
+            bool(golden),
             detail,
             "trend",
             data_used=("sma_50", "sma_200", "close", "atr_14"),

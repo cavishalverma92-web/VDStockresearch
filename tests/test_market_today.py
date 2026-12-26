@@ -45,11 +45,26 @@ def settings_stub(monkeypatch, tmp_path):
     monkeypatch.setattr(
         market_today, "kite_token_path", lambda: tmp_path / "secure" / "kite_token.json"
     )
+    from stock_platform.analytics.session_bars import SessionGrid
+
+    dates = (date(2026, 4, 29), date(2026, 4, 30))
+    symbols = ["UP.NS", "DOWN.NS", "FLAT.NS"]
+    monkeypatch.setattr(
+        market_today,
+        "load_grid",
+        lambda: SessionGrid(
+            dates,
+            dates[-1],
+            {s: {"kite": "raw", "yfinance": "raw"} for s in symbols},
+            {s: {} for s in symbols},
+            "kite",
+        ),
+    )
     return stub, tmp_path
 
 
 def _seed_prices(engine, symbol: str, closes: list[float]) -> None:
-    dates = pd.date_range("2026-04-28", periods=len(closes), freq="D")
+    dates = pd.date_range("2026-04-29", periods=len(closes), freq="D")
     frame = pd.DataFrame(
         {
             "open": closes,
@@ -78,9 +93,16 @@ def _score(symbol: str, score: float, *, risk: str = "Review risk") -> Composite
 
 
 def _seed_score(engine, symbol: str, as_of: date, score: float) -> None:
+    from stock_platform.analytics.session_bars import resolve_bars, score_evidence
+    from stock_platform.data.repositories.price_daily import fetch_price_daily
+
     with Session(engine) as session:
+        prices = fetch_price_daily(session, symbol, end=as_of)
+        selected = resolve_bars(prices, symbol, market_today.load_grid(), end=as_of)
+        assert not selected.reason
         upsert_composite_score(
             session,
+            evidence=score_evidence(selected.bars),
             symbol=symbol,
             as_of_date=as_of,
             composite=_score(symbol, score, risk=f"{symbol} risk"),
@@ -130,7 +152,7 @@ def test_market_today_summarizes_breadth_score_movers_and_events(engine, setting
         now=datetime(2026, 5, 1, 10, 0, tzinfo=UTC),
     )
 
-    assert summary.provider_health.label == "Healthy"
+    assert summary.provider_health.label == "Job completed"
     assert summary.breadth.advances == 1
     assert summary.breadth.declines == 1
     assert summary.breadth.unchanged == 1
@@ -194,3 +216,52 @@ def test_kite_token_countdown_handles_env_without_saved_time(engine, settings_st
     assert summary.kite_token.configured is True
     assert summary.kite_token.source == "env"
     assert summary.kite_token.status == "unknown"
+
+
+def test_old_unaudited_score_cannot_displace_verified_pair(engine, settings_stub):
+    symbol = "UP.NS"
+    _seed_prices(engine, symbol, [131.79, 137.80])
+    _seed_score(engine, symbol, date(2026, 4, 29), 50)
+    _seed_score(engine, symbol, date(2026, 4, 30), 55)
+    with Session(engine) as session:
+        upsert_composite_score(
+            session,
+            symbol=symbol,
+            as_of_date=date(2026, 4, 30),
+            composite=_score(symbol, 90),
+            source="yfinance",
+        )
+        session.commit()
+    summary = build_market_today_summary(engine=engine)
+    assert summary.top_attention.score.tolist() == [55]
+    assert summary.score_movers.score_change.tolist() == [5]
+
+
+def test_conflicting_close_and_duplicate_score_excluded(engine, settings_stub):
+    _seed_prices(engine, "UP.NS", [131.79, 137.80])
+    _seed_score(engine, "UP.NS", date(2026, 4, 30), 70)
+    with Session(engine) as session:
+        frame = pd.DataFrame(
+            [dict(open=136.8, high=137, low=135, close=136.8, volume=1000)],
+            index=pd.to_datetime(["2026-04-30"]),
+        )
+        upsert_price_daily(session, "UP.NS", frame, source="yfinance")
+        upsert_composite_score(
+            session,
+            symbol="UP.NS",
+            as_of_date=date(2026, 4, 30),
+            composite=_score("UP.NS", 60),
+            source="yfinance",
+        )
+        session.commit()
+    summary = build_market_today_summary(engine=engine)
+    assert summary.breadth.conflicted == 1 and summary.breadth.declines == 0
+    assert summary.score_movers.empty and summary.top_attention.empty
+
+
+def test_stale_count_independent_of_display(engine, settings_stub):
+    for i in range(21):
+        _seed_prices(engine, f"A{i}.NS", [100])
+    summary = build_market_today_summary(engine=engine, today=date(2026, 6, 1))
+    assert summary.health.stale_total == 21
+    assert len(summary.health.stale_symbols) == 20 and len(summary.stale_symbols) == 10

@@ -212,32 +212,24 @@ class DbFundamentalsProvider(FundamentalsDataProvider):
 
 
 def _pick_one_per_year(frame: pd.DataFrame, preferred_source: str | None) -> pd.DataFrame:
-    """If multiple sources exist for a year, keep the preferred (else first)."""
-    if "source" not in frame.columns or "fiscal_year" not in frame.columns:
-        return frame
-    if preferred_source is not None:
-        match = frame[frame["source"] == preferred_source]
-        if not match.empty:
-            return match.sort_values("fiscal_year").reset_index(drop=True)
-    return (
-        frame.sort_values(["fiscal_year", "source"])
-        .drop_duplicates("fiscal_year", keep="first")
-        .reset_index(drop=True)
-    )
+    return _unambiguous(frame, ["fiscal_year"], preferred_source)
 
 
 def _pick_one_per_quarter(frame: pd.DataFrame, preferred_source: str | None) -> pd.DataFrame:
-    if "source" not in frame.columns:
-        return frame
-    if preferred_source is not None:
-        match = frame[frame["source"] == preferred_source]
-        if not match.empty:
-            return match.sort_values(["fiscal_year", "fiscal_quarter"]).reset_index(drop=True)
-    return (
-        frame.sort_values(["fiscal_year", "fiscal_quarter", "source"])
-        .drop_duplicates(["fiscal_year", "fiscal_quarter"], keep="first")
-        .reset_index(drop=True)
-    )
+    return _unambiguous(frame, ["fiscal_year", "fiscal_quarter"], preferred_source)
+
+
+def _unambiguous(frame, period, preferred_source):
+    if (
+        "source" not in frame
+        or frame.source.isna().any()
+        or frame.duplicated(period).any()
+        or frame.source.nunique() != 1
+    ):
+        return frame.iloc[:0].copy()
+    if preferred_source and not frame.source.eq(preferred_source).all():
+        return frame.iloc[:0].copy()
+    return frame.sort_values(period).reset_index(drop=True)
 
 
 def _f(value: object) -> float | None:

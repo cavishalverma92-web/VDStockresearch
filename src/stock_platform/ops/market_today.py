@@ -9,14 +9,22 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
+from stock_platform.analytics.session_bars import (
+    SessionGrid,
+    load_grid,
+    resolve_bars,
+    score_evidence,
+    score_source,
+)
 from stock_platform.auth import kite_token_path
+from stock_platform.auth.kite_token_store import kite_session_expiry
 from stock_platform.config import get_settings
 from stock_platform.db import create_all_tables, get_engine
 from stock_platform.db.models import (
@@ -48,6 +56,13 @@ class MarketBreadth:
     declines: int
     unchanged: int
     advance_decline_ratio: float | None
+    expected: int | None = None
+    stale: int = 0
+    conflicted: int = 0
+    excluded: int = 0
+    previous_date: date | None = None
+    exclusions: tuple[tuple[str, str], ...] = ()
+    grid: SessionGrid | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -97,9 +112,9 @@ def build_market_today_summary(
     latest_run = health.recent_refresh_runs[0] if health.recent_refresh_runs else None
 
     with Session(active_engine) as session:
-        breadth = _market_breadth(session)
-        score_movers = _score_movers(session, limit=score_limit)
-        top_attention = _top_attention(session, limit=score_limit)
+        breadth, sources = _market_breadth(session, load_grid())
+        score_movers = _score_movers(session, limit=score_limit, breadth=breadth, sources=sources)
+        top_attention = _top_attention(session, limit=score_limit, breadth=breadth, sources=sources)
         upcoming_events = _upcoming_events(
             session,
             today=snapshot_today,
@@ -127,9 +142,15 @@ def _provider_health(latest_run) -> ProviderHealth:
             detail="Run the EOD refresh before treating saved data as current.",
         )
     status = str(latest_run.status or "").lower()
+    if status == "completed_with_fallback":
+        return ProviderHealth(
+            label="Fallback used",
+            color="amber",
+            detail=f"Refresh #{latest_run.run_id} used {latest_run.source}. Verify the source and session before relying on the close.",
+        )
     if status == "completed" and latest_run.failed_symbols == 0:
         return ProviderHealth(
-            label="Healthy",
+            label="Job completed",
             color="green",
             detail=f"Last refresh #{latest_run.run_id} completed without failed symbols.",
         )
@@ -149,55 +170,96 @@ def _provider_health(latest_run) -> ProviderHealth:
     )
 
 
-def _market_breadth(session: Session) -> MarketBreadth:
-    rows = session.execute(
-        select(PriceDaily.symbol, PriceDaily.trade_date, PriceDaily.close).order_by(
-            PriceDaily.symbol.asc(),
-            PriceDaily.trade_date.desc(),
-            PriceDaily.id.desc(),
-        )
-    ).all()
-    if not rows:
-        return MarketBreadth(None, 0, 0, 0, 0, None)
+def _market_breadth(session, grid):
+    from stock_platform.data.repositories.price_daily import fetch_price_daily
 
-    by_symbol: dict[str, list[tuple[date, float]]] = {}
-    latest_trade_date: date | None = None
-    for symbol, trade_date, close in rows:
-        cleaned = str(symbol)
-        by_symbol.setdefault(cleaned, [])
-        if len(by_symbol[cleaned]) < 2:
-            by_symbol[cleaned].append((trade_date, float(close)))
-        if latest_trade_date is None or trade_date > latest_trade_date:
-            latest_trade_date = trade_date
-
-    advances = declines = unchanged = compared = 0
-    for points in by_symbol.values():
-        if len(points) < 2:
+    if grid is None or len(grid.sessions) < 2:
+        return MarketBreadth(None, 0, 0, 0, 0, None), {}
+    previous, final = grid.sessions[-2:]
+    sources = {}
+    exclusions = []
+    advances = declines = unchanged = stale = conflicted = 0
+    latest = dict(
+        session.execute(
+            select(PriceDaily.symbol, func.max(PriceDaily.trade_date))
+            .where(PriceDaily.trade_date <= final, ~PriceDaily.source.startswith("unconfirmed:"))
+            .group_by(PriceDaily.symbol)
+        ).all()
+    )
+    for symbol in sorted(grid.basis):
+        frame = fetch_price_daily(session, symbol, start=previous, end=final)
+        selection = resolve_bars(frame, symbol, grid, start=previous)
+        if selection.reason:
+            exclusions.append((symbol, selection.reason))
+            stale += int(symbol in latest and latest[symbol] < final)
+            conflicted += int(bool(selection.conflicts))
             continue
-        latest_close = points[0][1]
-        previous_close = points[1][1]
-        compared += 1
-        if latest_close > previous_close:
-            advances += 1
-        elif latest_close < previous_close:
-            declines += 1
-        else:
-            unchanged += 1
+        old, new = selection.bars.close.tolist()
+        advances += int(new > old)
+        declines += int(new < old)
+        unchanged += int(new == old)
+        sources[symbol] = selection.bars.source.iloc[-1]
+    ratio = round(advances / declines, 2) if declines else None
+    return MarketBreadth(
+        final,
+        len(sources),
+        advances,
+        declines,
+        unchanged,
+        ratio,
+        len(grid.basis),
+        stale,
+        conflicted,
+        len(exclusions),
+        previous,
+        tuple(exclusions),
+        grid,
+    ), sources
 
-    ratio = round(advances / declines, 2) if declines else (float(advances) if advances else None)
-    return MarketBreadth(latest_trade_date, compared, advances, declines, unchanged, ratio)
+
+def _verified_score(session, row, grid):
+    from stock_platform.data.repositories.price_daily import fetch_price_daily
+
+    reasons = _json_list(row.reasons_json)
+    if (
+        grid is None
+        or row.score is None
+        or not any(v.startswith("Technical v3 inputs ") for v in reasons)
+    ):
+        return False
+    frame = fetch_price_daily(session, row.symbol, start=grid.sessions[0], end=row.as_of_date)
+    selection = resolve_bars(frame, row.symbol, grid, end=row.as_of_date)
+    return (
+        not selection.reason
+        and score_source(selection.bars) == row.source
+        and score_evidence(selection.bars) in reasons
+    )
 
 
-def _score_movers(session: Session, *, limit: int) -> pd.DataFrame:
+def _matches_close_source(score_provider, close_provider):
+    # _verified_score separately checks the complete history and provenance.
+    return score_provider == close_provider or (
+        score_provider == "reviewed:yfinance" and close_provider == "yfinance"
+    )
+
+
+def _score_movers(session: Session, *, limit: int, breadth, sources) -> pd.DataFrame:
     rows = session.execute(
         select(
             CompositeScoreSnapshot.symbol,
             CompositeScoreSnapshot.as_of_date,
             CompositeScoreSnapshot.score,
-            CompositeScoreSnapshot.band,
+            CompositeScoreSnapshot.reasons_json,
             CompositeScoreSnapshot.active_signal_count,
             CompositeScoreSnapshot.source,
-        ).order_by(
+        )
+        .where(
+            CompositeScoreSnapshot.reasons_json.contains("Technical v3 inputs "),
+            CompositeScoreSnapshot.as_of_date.in_(
+                [breadth.previous_date, breadth.latest_trade_date]
+            ),
+        )
+        .order_by(
             CompositeScoreSnapshot.symbol.asc(),
             CompositeScoreSnapshot.as_of_date.desc(),
             CompositeScoreSnapshot.id.desc(),
@@ -206,14 +268,22 @@ def _score_movers(session: Session, *, limit: int) -> pd.DataFrame:
     by_symbol: dict[str, list[object]] = {}
     for row in rows:
         by_symbol.setdefault(str(row.symbol), [])
-        if len(by_symbol[str(row.symbol)]) < 2 and row.score is not None:
+        if row.score is not None:
             by_symbol[str(row.symbol)].append(row)
 
     records: list[dict[str, object]] = []
     for symbol, points in by_symbol.items():
-        if len(points) < 2:
+        if len(points) != 2:
             continue
         latest, previous = points[0], points[1]
+        if (
+            latest.as_of_date == previous.as_of_date
+            or latest.source != previous.source
+            or not _matches_close_source(latest.source, sources.get(symbol))
+            or not _verified_score(session, latest, breadth.grid)
+            or not _verified_score(session, previous, breadth.grid)
+        ):
+            continue
         change = float(latest.score) - float(previous.score)
         records.append(
             {
@@ -223,7 +293,6 @@ def _score_movers(session: Session, *, limit: int) -> pd.DataFrame:
                 "score": round(float(latest.score), 1),
                 "previous_score": round(float(previous.score), 1),
                 "score_change": round(change, 1),
-                "band": latest.band,
                 "signals": int(latest.active_signal_count or 0),
                 "source": latest.source,
             }
@@ -241,29 +310,37 @@ def _score_movers(session: Session, *, limit: int) -> pd.DataFrame:
     )
 
 
-def _top_attention(session: Session, *, limit: int) -> pd.DataFrame:
-    latest_date = session.scalar(
-        select(CompositeScoreSnapshot.as_of_date)
-        .order_by(CompositeScoreSnapshot.as_of_date.desc())
-        .limit(1)
-    )
+def _top_attention(session: Session, *, limit: int, breadth, sources) -> pd.DataFrame:
+    latest_date = breadth.latest_trade_date
     if latest_date is None:
         return _empty_attention_frame()
 
     rows = session.scalars(
         select(CompositeScoreSnapshot)
-        .where(CompositeScoreSnapshot.as_of_date == latest_date)
+        .where(
+            CompositeScoreSnapshot.as_of_date == latest_date,
+            CompositeScoreSnapshot.reasons_json.contains("Technical v3 inputs "),
+        )
         .order_by(
             CompositeScoreSnapshot.score.desc().nullslast(),
             CompositeScoreSnapshot.active_signal_count.desc(),
         )
-        .limit(max(1, int(limit)))
     ).all()
     if not rows:
         return _empty_attention_frame()
 
     records = []
+    from collections import Counter
+
+    counts = Counter(row.symbol for row in rows)
     for row in rows:
+        if (
+            not _matches_close_source(row.source, sources.get(row.symbol))
+            or counts[row.symbol] != 1
+        ):
+            continue
+        if not _verified_score(session, row, breadth.grid):
+            continue
         risks = _json_list(row.risks_json)
         missing = _json_list(row.missing_data_json)
         records.append(
@@ -271,13 +348,12 @@ def _top_attention(session: Session, *, limit: int) -> pd.DataFrame:
                 "symbol": row.symbol,
                 "as_of_date": row.as_of_date,
                 "score": None if row.score is None else round(float(row.score), 1),
-                "band": row.band,
                 "signals": row.active_signal_count,
                 "risk_callout": risks[0] if risks else (missing[0] if missing else "Review chart"),
                 "source": row.source,
             }
         )
-    return pd.DataFrame(records)
+    return pd.DataFrame(records).head(limit) if records else _empty_attention_frame()
 
 
 def _upcoming_events(session: Session, *, today: date, trading_days: int) -> pd.DataFrame:
@@ -322,6 +398,10 @@ def _stale_symbols_frame(health: DataHealthReport, *, limit: int) -> pd.DataFram
 
 def _kite_token_countdown(*, now: datetime) -> KiteTokenCountdown:
     settings = get_settings()
+    if getattr(settings, "daily_source", "kite") != "kite":
+        return KiteTokenCountdown(
+            False, "disabled", None, None, None, "optional", "Kite is optional."
+        )
     token_configured = False
     source = "missing"
     saved_at = _read_token_saved_at()
@@ -341,7 +421,7 @@ def _kite_token_countdown(*, now: datetime) -> KiteTokenCountdown:
             expires_at=None,
             hours_remaining=None,
             status="missing",
-            message="Kite token missing; app will use yfinance fallback where possible.",
+            message="Kite is selected. Check its session in Settings.",
         )
 
     if saved_at is None:
@@ -397,11 +477,7 @@ def _read_token_saved_at() -> datetime | None:
 
 
 def _kite_expiry_for_saved_at(saved_at: datetime) -> datetime:
-    saved_ist = _as_ist(saved_at)
-    same_day_expiry = datetime.combine(saved_ist.date(), time(hour=6), tzinfo=IST)
-    if saved_ist < same_day_expiry:
-        return same_day_expiry
-    return same_day_expiry + timedelta(days=1)
+    return kite_session_expiry(_as_ist(saved_at))
 
 
 def _as_ist(value: datetime) -> datetime:

@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import pandas as pd
 
+from stock_platform.analytics.fundamentals.eligibility import approved_accounts
+from stock_platform.config import get_thresholds_config
+
 # Metrics where a higher raw value is better (higher rank = better).
 _HIGH_IS_BETTER: list[str] = [
     "roe_pct",
@@ -45,7 +48,9 @@ _GROUP_COLS: dict[str, str] = {
 }
 
 
-def compute_sector_percentile_ranks(summary: pd.DataFrame) -> pd.DataFrame:
+def compute_sector_percentile_ranks(
+    summary: pd.DataFrame, *, min_peers: int | None = None
+) -> pd.DataFrame:
     """Return `summary` with added percentile rank columns (0–100).
 
     For each metric + peer group combination, a column is added:
@@ -54,33 +59,35 @@ def compute_sector_percentile_ranks(summary: pd.DataFrame) -> pd.DataFrame:
     Example: ``roe_pct_sector_rank``, ``debt_to_equity_mkt_cap_rank``.
 
     Stocks with NaN for a metric receive NaN for that metric's rank.
-    A stock that is the sole valid member of its peer group receives rank 100
-    (it is, by definition, the best in its group).
+    Only approved, distinct peers count towards the configured minimum.
     """
     if summary.empty:
         return summary.copy()
 
     df = summary.copy()
+    minimum = (
+        get_thresholds_config()["ranking"]["min_peers_required"] if min_peers is None else min_peers
+    )
+    eligible = df.apply(approved_accounts, axis=1) & ~df.symbol.duplicated(keep=False)
 
     for group_col, suffix in _GROUP_COLS.items():
         if group_col not in df.columns:
             continue
 
-        for metric in _HIGH_IS_BETTER:
-            if metric not in df.columns:
+        for metric in [*_HIGH_IS_BETTER, *_LOW_IS_BETTER]:
+            if metric not in df:
                 continue
-            col = f"{metric}_{suffix}_rank"
-            df[col] = df.groupby(group_col, group_keys=False)[metric].transform(
-                lambda s: s.rank(pct=True, na_option="keep") * 100
+            values = (
+                pd.to_numeric(df[metric], errors="coerce")
+                .where(eligible)
+                .replace([float("inf"), float("-inf")], float("nan"))
             )
-
-        for metric in _LOW_IS_BETTER:
-            if metric not in df.columns:
-                continue
-            col = f"{metric}_{suffix}_rank"
-            df[col] = df.groupby(group_col, group_keys=False)[metric].transform(
-                lambda s: s.rank(pct=True, ascending=False, na_option="keep") * 100
-            )
+            groups = values.groupby(df[group_col])
+            n = groups.transform("count")
+            df[f"{metric}_{suffix}_n"] = n
+            df[f"{metric}_{suffix}_rank"] = (
+                groups.rank(pct=True, ascending=metric in _HIGH_IS_BETTER) * 100
+            ).where(n >= minimum)
 
     return df
 

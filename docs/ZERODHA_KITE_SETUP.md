@@ -1,8 +1,6 @@
 # Zerodha Kite Connect Setup
 
-This project uses Zerodha Kite Connect as the preferred **market-data and instrument-metadata** provider when it is configured.
-
-yfinance remains the fallback provider.
+Kite is optional. The [private daily pilot](DAILY_REFRESH.md) works without a Kite session. Enable Kite only for a separate authorized check or by explicitly selecting it for local daily prices.
 
 ## What Kite Is Used For
 
@@ -56,7 +54,7 @@ Open local `.env` in the project root and set:
 KITE_API_KEY=your_api_key_here
 KITE_API_SECRET=your_api_secret_here
 KITE_ACCESS_TOKEN=
-MARKET_DATA_PROVIDER=kite
+EOD_PROVIDER=kite
 ENABLE_KITE_MARKET_DATA=true
 ENABLE_KITE_TRADING=false
 ENABLE_KITE_PORTFOLIO=false
@@ -64,97 +62,35 @@ ENABLE_KITE_PORTFOLIO=false
 
 Never commit `.env`. It is ignored by Git.
 
-## Provider Modes
+## Provider selection
 
-```text
-MARKET_DATA_PROVIDER=kite
-```
+The legacy MARKET_DATA_PROVIDER setting cannot opt you into a daily login. A local EOD_PROVIDER=kite refresh requires working Kite access and will fail if access is missing. To return to the login-free pilot, select upstox or your authorized csv supplier and restart.
 
-Prefer Kite. If Kite is missing, expired, unmapped, fails, or fails validation, automatically use yfinance fallback.
+## Sign in for a local market-data check
 
-```text
-MARKET_DATA_PROVIDER=yfinance
-```
-
-Use yfinance only.
-
-```text
-MARKET_DATA_PROVIDER=auto
-```
-
-Use Kite only when API key, API secret, access token, and market-data flag are present. Otherwise use yfinance.
-
-## Generate Login URL
-
-1. Start the app:
+Start the Settings page from the project directory. Bind it to the loopback address. This opens the sign-in tools without starting the full dashboard.
 
 ```powershell
-streamlit run src\stock_platform\ui\streamlit_app.py
+.\.venv\Scripts\python.exe -I -B -m streamlit run src/stock_platform/ui/pages/90_settings.py --server.address=127.0.0.1 --server.port=8765 --server.headless=true --browser.gatherUsageStats=false
 ```
 
-2. Open **Operations & Alerts**.
-3. Open **Zerodha API Setup**.
-4. Click **Generate Zerodha Login URL**.
-5. Open the link and complete Zerodha login.
+1. Open [local Settings](http://127.0.0.1:8765) and select **Open Zerodha login**. Enter credentials and complete the second factor only on Zerodha.
+2. At the registered redirect address, copy only the temporary `request_token` value. The browser may show a connection error when the separate redirect server is absent. Do not share that URL or any token with another person or in chat.
+3. Immediately paste the value into the password field in Settings and choose **Verify and save Kite session**. The form checks an Infosys quote and Reliance historical candles before replacing the local session. Failure leaves the previous file intact.
+4. Confirm the success message. A successful login alone does not establish complete market history. The [Kite documentation](https://kite.trade/docs/connect/v3/user/) describes the short-lived request token and the 6 AM expiry. The app rejects stale stored sessions at the next 06:00 IST boundary. Sign in after 06:00 IST on each day of the check. A logout or revocation can end access earlier.
+5. Keep the local session file private. It is stored as JSON under data/secure and is excluded from Git. It is not an encrypted vault. The app leaves .env unchanged.
 
-## Copy `request_token`
+Check the active session from the project directory with `.\.venv\Scripts\python.exe -I -B -m stock_platform.jobs.verify_kite_close --check-access`. This command checks market data only. A successful test is separate from the [two-session price comparison](DAILY_REFRESH.md).
 
-After login, Zerodha redirects your browser back to something like:
+## Source handling
 
-```text
-http://localhost:8501/?request_token=...&action=login&status=success
-```
-
-Copy only the value after:
-
-```text
-request_token=
-```
-
-Do not copy the whole URL.
-
-## Generate `access_token`
-
-1. Paste the temporary `request_token` into the app.
-2. Click **Generate Access Token**.
-3. The app does not display the full token.
-4. Click **Save generated token to local .env**.
-5. Restart Streamlit so settings reload.
-
-The access token is sensitive. Treat it like a password.
-
-## Why The Access Token May Need Refresh
-
-Kite access tokens are session tokens and can expire. Expect to regenerate them regularly, often daily.
-
-## Test The Setup
-
-In **Zerodha API Setup**:
-
-1. Generate login URL.
-2. Generate access token.
-3. Test Kite market-data connection.
-4. Test RELIANCE LTP from Kite.
-5. Test RELIANCE historical candles from Kite.
-6. Confirm the main chart displays **Data source: Zerodha Kite** when Kite works.
-7. Temporarily remove `KITE_ACCESS_TOKEN` from `.env`, restart Streamlit, and confirm the main chart falls back to yfinance.
-
-## How Fallback Works
-
-The main chart asks the market-data router for OHLCV data.
-
-The router:
-
-1. Tries Kite first when `MARKET_DATA_PROVIDER=kite`.
-2. Validates the Kite OHLCV data.
-3. Falls back to yfinance if Kite is unavailable, expired, fails, has no instrument token, or returns invalid data.
-4. Marks the resulting data source in the UI.
+The daily router validates candles and checks for a required reviewed close. It keeps the selected provider throughout a private refresh. Explicit legacy integrations can still request labelled fallback.
 
 Fundamentals, events, ownership, insider trades, mutual fund holdings, and concalls remain separate providers. They do not use Kite.
 
 ## Instrument Master Cache
 
-After the access token works, sync instruments locally:
+A manual instrument export is optional. The five-company check uses the in-memory NSE instrument list. To export separately, run this command locally.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\sync_kite_instruments.py
@@ -210,6 +146,6 @@ Check:
 - date range is valid
 - Kite Connect subscription supports historical data
 
-### Main chart uses yfinance
+### Saved chart mentions yfinance
 
-This is expected when Kite is not usable. Check the visible warning in the app. It should say Kite data was unavailable and yfinance fallback was used.
+Previously saved history retains its original provider and observation date. Check Data Health for actual refresh results.

@@ -1,34 +1,17 @@
-"""Simple signal event backtest runner for Phase 2.
-
-Evaluates forward returns for signal observations saved in the signal_audit
-table.  For each saved event the runner:
-
-1. Uses the stored close price as the entry price (no look-ahead).
-2. Looks at OHLCV bars strictly *after* the signal date.
-3. Records exit price at a fixed holding-day horizon.
-4. Computes Maximum Favorable Excursion (MFE) and Maximum Adverse Excursion
-   (MAE) over the holding window.
-5. Aggregates win rate, profit factor, and other stats per signal type.
-
-This is an educational analysis tool.  The sample set is small (only stocks
-the user has scanned) so treat the stats as directional, not conclusive.
-No forward-looking data is used in the return calculation.
-"""
+"""Descriptive gross same-close returns on selected legacy events."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
-from math import prod
+from math import isfinite
 
 import pandas as pd
 from sqlalchemy.orm import Session
 
-from stock_platform.data.providers.yahoo import YahooFinanceProvider
+from stock_platform.analytics.session_bars import SessionGrid, quoted_price, resolve_bars
 from stock_platform.data.repositories import was_index_member_on
-from stock_platform.utils.logging import get_backtest_logger
-
-log = get_backtest_logger(__name__)
 
 
 @dataclass
@@ -45,6 +28,10 @@ class TradeResult:
     mfe_pct: float | None
     mae_pct: float | None
     holding_days: int
+    status: str = "completed"
+    reason: str = ""
+    known_at: date | None = None
+    source: str | None = None
 
 
 @dataclass
@@ -64,148 +51,88 @@ class BacktestSummary:
     worst_trade_pct: float | None
 
 
-@dataclass
-class PortfolioBacktestMetrics:
-    """Portfolio-level diagnostics for completed signal trades."""
-
-    total_signals: int
-    completed_trades: int
-    pending_trades: int
-    absolute_return_pct: float | None
-    cagr_pct: float | None
-    win_rate_pct: float | None
-    avg_return_pct: float | None
-    max_drawdown_pct: float | None
-    sharpe_ratio: float | None
-    sortino_ratio: float | None
-    exposure_time_pct: float | None
-    turnover: int
-    avg_holding_period_days: float | None
-    unique_symbols: int
-    max_symbol_concentration_pct: float | None
+def _ist_date(value):
+    stamp = pd.to_datetime(value, utc=True, errors="coerce")
+    return None if pd.isna(stamp) else stamp.tz_convert("Asia/Kolkata").date()
 
 
 def run_signal_backtest(
     events: pd.DataFrame,
-    price_provider: YahooFinanceProvider | None = None,
+    prices: Mapping[str, pd.DataFrame] | None = None,
     holding_days: int = 20,
     membership_session: Session | None = None,
     index_name: str | None = None,
+    *,
+    grid: SessionGrid | None = None,
 ) -> tuple[list[TradeResult], list[BacktestSummary]]:
-    """Evaluate forward returns for saved signal events.
-
-    Args:
-        events: DataFrame from ``fetch_signal_event_export()`` with at minimum
-                columns: event_date, symbol, signal, active, close.
-        price_provider: OHLCV provider. Defaults to ``YahooFinanceProvider()``.
-        holding_days: Number of trading days to hold after the signal date.
-        membership_session: optional SQLAlchemy session used to filter events
-            by point-in-time index membership.
-        index_name: optional index name such as ``"Nifty 50"``. When provided
-            with ``membership_session``, events are only backtested if the
-            symbol belonged to that index on the event date.
-
-    Returns:
-        ``(trade_results, per_signal_summaries)``
-    """
+    """Require a timely signal and an uninterrupted, confirmed saved price window."""
     if events is None or events.empty:
         return [], []
-
+    if holding_days <= 0:
+        raise ValueError("A positive horizon is required")
     events = filter_events_by_index_membership(events, membership_session, index_name)
-    if events.empty:
-        return [], []
-
-    provider = price_provider or YahooFinanceProvider()
-
-    # Download price history once per symbol (covers all its signal dates).
-    price_cache: dict[str, pd.DataFrame] = {}
-    for symbol in events["symbol"].unique():
-        earliest = _earliest_date_for_symbol(events, symbol)
-        download_start = earliest - timedelta(days=10)
-        try:
-            frame = provider.get_ohlcv(
-                symbol=symbol,
-                start=download_start,
-                end=date.today(),
-            )
-            if not frame.empty:
-                price_cache[symbol] = frame.sort_index()
-                log.info("Backtest: cached {} rows for {}", len(frame), symbol)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Backtest: could not download {} — {}", symbol, exc)
-
-    trades: list[TradeResult] = []
+    trades = []
     for _, row in events.iterrows():
         symbol = str(row["symbol"])
-        signal = str(row["signal"])
-        entry_date = _as_date(row["event_date"])
-        entry_price = _optional_float(row.get("close"))
-
-        if entry_price is None or symbol not in price_cache:
-            trades.append(
-                TradeResult(
-                    symbol=symbol,
-                    signal=signal,
-                    entry_date=entry_date,
-                    entry_price=entry_price,
-                    exit_date=None,
-                    exit_price=None,
-                    return_pct=None,
-                    mfe_pct=None,
-                    mae_pct=None,
-                    holding_days=holding_days,
-                )
-            )
-            continue
-
-        prices = price_cache[symbol]
-        # Only look at bars strictly after the signal date (no look-ahead).
-        future_mask = pd.Series(prices.index).apply(lambda t, d=entry_date: t.date() > d).values
-        future = prices.iloc[future_mask]
-
-        if future.empty:
-            trades.append(
-                TradeResult(
-                    symbol=symbol,
-                    signal=signal,
-                    entry_date=entry_date,
-                    entry_price=entry_price,
-                    exit_date=None,
-                    exit_price=None,
-                    return_pct=None,
-                    mfe_pct=None,
-                    mae_pct=None,
-                    holding_days=holding_days,
-                )
-            )
-            continue
-
-        window = future.head(holding_days)
-        exit_row = window.iloc[-1]
-        exit_dt = exit_row.name
-        exit_date_val = exit_dt.date() if hasattr(exit_dt, "date") else None
-        exit_price = float(exit_row["close"])
-        return_pct = (exit_price - entry_price) / entry_price * 100
-        mfe_pct = (float(window["high"].max()) - entry_price) / entry_price * 100
-        mae_pct = (float(window["low"].min()) - entry_price) / entry_price * 100
-
-        trades.append(
-            TradeResult(
-                symbol=symbol,
-                signal=signal,
-                entry_date=entry_date,
-                entry_price=entry_price,
-                exit_date=exit_date_val,
-                exit_price=exit_price,
-                return_pct=return_pct,
-                mfe_pct=mfe_pct,
-                mae_pct=mae_pct,
-                holding_days=holding_days,
-            )
+        entry = _as_date(row["event_date"])
+        price = _optional_float(row.get("close"))
+        trade = TradeResult(
+            symbol,
+            str(row["signal"]),
+            entry,
+            price,
+            None,
+            None,
+            None,
+            None,
+            None,
+            holding_days,
+            "unavailable",
         )
-
-    summaries = _compute_summaries(trades)
-    return trades, summaries
+        trades.append(trade)
+        if grid is None or entry not in grid.sessions:
+            trade.reason = "No confirmed calendar for entry"
+            continue
+        if price is None or price <= 0 or _ist_date(row.get("observed_at")) != entry:
+            trade.reason = "Invalid entry or observation unavailable on entry date"
+            continue
+        saved = prices.get(symbol) if prices is not None else None
+        if saved is None:
+            trade.reason = "Saved prices inaccessible"
+            continue
+        first = grid.sessions.index(entry)
+        horizon = grid.sessions[first : first + holding_days + 1]
+        result = resolve_bars(saved, symbol, grid, start=entry, end=horizon[-1])
+        if result.reason:
+            trade.reason = result.reason
+            if result.reason.startswith("Unresolved"):
+                trade.status = "unresolved"
+            continue
+        bars = result.bars
+        trade.source = bars.source.iloc[0]
+        if trade.source != str(row.get("source")) or (
+            quoted_price(price, bars.quote_factor.iloc[0]) != bars.original_close.iloc[0]
+        ):
+            trade.reason = "Entry source or close cannot be reconciled"
+            continue
+        trade.entry_price = float(bars.close.iloc[0])
+        if len(horizon) <= holding_days:
+            trade.status = "pending"
+            trade.reason = f"{len(horizon) - 1} of {holding_days} later sessions confirmed"
+            continue
+        window = bars.iloc[1:]
+        knowledge = [_ist_date(v) for v in bars.get("fetched_at", [])]
+        if len(knowledge) != len(bars) or None in knowledge:
+            trade.reason = "Price availability unknown"
+            continue
+        trade.known_at = max(horizon[-1], *knowledge)
+        trade.exit_date = horizon[-1]
+        trade.exit_price = float(window.close.iloc[-1])
+        trade.return_pct = (trade.exit_price / trade.entry_price - 1) * 100
+        trade.mfe_pct = (float(window.high.max()) / trade.entry_price - 1) * 100
+        trade.mae_pct = (float(window.low.min()) / trade.entry_price - 1) * 100
+        trade.status = "completed"
+    return trades, _compute_summaries(trades)
 
 
 def trades_to_frame(trades: list[TradeResult]) -> pd.DataFrame:
@@ -221,6 +148,10 @@ def trades_to_frame(trades: list[TradeResult]) -> pd.DataFrame:
         "mfe_pct",
         "mae_pct",
         "holding_days",
+        "status",
+        "reason",
+        "known_at",
+        "source",
     ]
     if not trades:
         return pd.DataFrame(columns=columns)
@@ -238,6 +169,10 @@ def trades_to_frame(trades: list[TradeResult]) -> pd.DataFrame:
                 "mfe_pct": _round2(t.mfe_pct),
                 "mae_pct": _round2(t.mae_pct),
                 "holding_days": t.holding_days,
+                "status": t.status,
+                "reason": t.reason,
+                "known_at": t.known_at,
+                "source": t.source,
             }
             for t in trades
         ]
@@ -282,113 +217,6 @@ def summaries_to_frame(summaries: list[BacktestSummary]) -> pd.DataFrame:
     )
 
 
-def compute_portfolio_metrics(trades: list[TradeResult]) -> PortfolioBacktestMetrics:
-    """Compute broad backtest diagnostics from completed trade outcomes."""
-    total = len(trades)
-    completed = [trade for trade in trades if trade.return_pct is not None]
-    pending = total - len(completed)
-
-    if not completed:
-        return PortfolioBacktestMetrics(
-            total_signals=total,
-            completed_trades=0,
-            pending_trades=pending,
-            absolute_return_pct=None,
-            cagr_pct=None,
-            win_rate_pct=None,
-            avg_return_pct=None,
-            max_drawdown_pct=None,
-            sharpe_ratio=None,
-            sortino_ratio=None,
-            exposure_time_pct=None,
-            turnover=0,
-            avg_holding_period_days=None,
-            unique_symbols=0,
-            max_symbol_concentration_pct=None,
-        )
-
-    ordered = sorted(
-        completed, key=lambda trade: (trade.exit_date or trade.entry_date, trade.symbol)
-    )
-    returns = pd.Series([trade.return_pct / 100 for trade in ordered], dtype=float)
-    compounded = prod(1 + value for value in returns) - 1
-    win_rate = float((returns > 0).mean() * 100)
-    avg_return = float(returns.mean() * 100)
-
-    start = min(trade.entry_date for trade in ordered)
-    end_candidates = [trade.exit_date for trade in ordered if trade.exit_date is not None]
-    end = max(end_candidates) if end_candidates else max(trade.entry_date for trade in ordered)
-    span_days = max((end - start).days, 1)
-    cagr = ((1 + compounded) ** (365 / span_days) - 1) * 100 if span_days >= 30 else None
-
-    equity = (1 + returns).cumprod()
-    drawdown = (equity / equity.cummax()) - 1
-    max_drawdown = float(drawdown.min() * 100)
-
-    periods_per_year = 252 / max(ordered[0].holding_days, 1)
-    return_std = float(returns.std(ddof=1)) if len(returns) > 1 else 0.0
-    sharpe = (float(returns.mean()) / return_std * (periods_per_year**0.5)) if return_std else None
-    downside = returns[returns < 0]
-    downside_std = float(downside.std(ddof=1)) if len(downside) > 1 else 0.0
-    sortino = (
-        float(returns.mean()) / downside_std * (periods_per_year**0.5) if downside_std else None
-    )
-
-    total_holding_calendar_days = sum(
-        max(((trade.exit_date or trade.entry_date) - trade.entry_date).days, 1) for trade in ordered
-    )
-    exposure = min(100.0, total_holding_calendar_days / span_days * 100)
-    symbol_counts = pd.Series([trade.symbol for trade in ordered]).value_counts()
-    concentration = float(symbol_counts.iloc[0] / len(ordered) * 100)
-
-    return PortfolioBacktestMetrics(
-        total_signals=total,
-        completed_trades=len(ordered),
-        pending_trades=pending,
-        absolute_return_pct=compounded * 100,
-        cagr_pct=cagr,
-        win_rate_pct=win_rate,
-        avg_return_pct=avg_return,
-        max_drawdown_pct=max_drawdown,
-        sharpe_ratio=sharpe,
-        sortino_ratio=sortino,
-        exposure_time_pct=exposure,
-        turnover=len(ordered),
-        avg_holding_period_days=float(sum(trade.holding_days for trade in ordered) / len(ordered)),
-        unique_symbols=int(symbol_counts.size),
-        max_symbol_concentration_pct=concentration,
-    )
-
-
-def portfolio_metrics_to_frame(metrics: PortfolioBacktestMetrics) -> pd.DataFrame:
-    """Return portfolio metrics as a compact two-column table."""
-    return pd.DataFrame(
-        [
-            {"metric": "Total signals", "value": metrics.total_signals},
-            {"metric": "Completed trades", "value": metrics.completed_trades},
-            {"metric": "Pending trades", "value": metrics.pending_trades},
-            {"metric": "Absolute return %", "value": _round2(metrics.absolute_return_pct)},
-            {"metric": "CAGR %", "value": _round2(metrics.cagr_pct)},
-            {"metric": "Win rate %", "value": _round2(metrics.win_rate_pct)},
-            {"metric": "Average return %", "value": _round2(metrics.avg_return_pct)},
-            {"metric": "Max drawdown %", "value": _round2(metrics.max_drawdown_pct)},
-            {"metric": "Sharpe ratio", "value": _round2(metrics.sharpe_ratio)},
-            {"metric": "Sortino ratio", "value": _round2(metrics.sortino_ratio)},
-            {"metric": "Exposure time %", "value": _round2(metrics.exposure_time_pct)},
-            {"metric": "Turnover", "value": metrics.turnover},
-            {
-                "metric": "Average holding period",
-                "value": _round2(metrics.avg_holding_period_days),
-            },
-            {"metric": "Unique symbols", "value": metrics.unique_symbols},
-            {
-                "metric": "Max symbol concentration %",
-                "value": _round2(metrics.max_symbol_concentration_pct),
-            },
-        ]
-    )
-
-
 def filter_events_by_index_membership(
     events: pd.DataFrame,
     membership_session: Session | None,
@@ -418,8 +246,17 @@ def run_walk_forward_validation(
     validate_years: int = 1,
 ) -> pd.DataFrame:
     """Compare train-window and next-window performance by signal type."""
+    if train_years < 1 or validate_years < 1:
+        raise ValueError("Positive window sizes required")
     completed = sorted(
-        [trade for trade in trades if trade.return_pct is not None],
+        [
+            trade
+            for trade in trades
+            if trade.status == "completed"
+            and trade.return_pct is not None
+            and trade.exit_date
+            and trade.known_at
+        ],
         key=lambda trade: trade.entry_date,
     )
     columns = [
@@ -435,6 +272,7 @@ def run_walk_forward_validation(
         "validate_avg_return_pct",
         "validate_win_rate_pct",
         "performance_drift_pct",
+        "evidence",
     ]
     if not completed:
         return pd.DataFrame(columns=columns)
@@ -450,12 +288,18 @@ def run_walk_forward_validation(
         train_start = window_start
         train_end = train_start + timedelta(days=train_days)
         validate_start = train_end + timedelta(days=1)
-        validate_end = validate_start + timedelta(days=validate_days)
+        validate_end = validate_start + timedelta(days=validate_days - 1)
         train_trades = [
-            trade for trade in completed if train_start <= trade.entry_date <= train_end
+            trade
+            for trade in completed
+            if train_start <= trade.entry_date <= train_end
+            and max(trade.exit_date, trade.known_at) <= train_end
         ]
         validate_trades = [
-            trade for trade in completed if validate_start <= trade.entry_date <= validate_end
+            trade
+            for trade in completed
+            if validate_start <= trade.entry_date <= validate_end
+            and max(trade.exit_date, trade.known_at) <= validate_end
         ]
 
         for signal in sorted({trade.signal for trade in [*train_trades, *validate_trades]}):
@@ -478,6 +322,7 @@ def run_walk_forward_validation(
                     "validate_avg_return_pct": _round2(validate_avg),
                     "validate_win_rate_pct": _round2(_win_rate(validate_signal)),
                     "performance_drift_pct": _round2(drift),
+                    "evidence": "insufficient" if drift is None else "descriptive only",
                 }
             )
 
@@ -548,12 +393,6 @@ def _compute_summaries(trades: list[TradeResult]) -> list[BacktestSummary]:
     return summaries
 
 
-def _earliest_date_for_symbol(events: pd.DataFrame, symbol: str) -> date:
-    symbol_events = events[events["symbol"] == symbol]
-    dates = pd.to_datetime(symbol_events["event_date"]).dt.date
-    return min(dates)
-
-
 def _as_date(value: object) -> date:
     if isinstance(value, date) and not isinstance(value, pd.Timestamp):
         return value
@@ -565,7 +404,7 @@ def _optional_float(value: object) -> float | None:
         return None
     try:
         f = float(value)
-        return None if pd.isna(f) else f
+        return None if not isfinite(f) else f
     except (TypeError, ValueError):
         return None
 

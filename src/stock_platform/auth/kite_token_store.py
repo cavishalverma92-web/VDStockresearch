@@ -23,7 +23,8 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import UTC, datetime
+import tempfile
+from datetime import UTC, datetime, time, timedelta, timezone
 from pathlib import Path
 
 from stock_platform.config import DATA_DIR, get_settings
@@ -39,6 +40,14 @@ def kite_token_path(*, data_dir: Path | None = None) -> Path:
     """Return the canonical path to the Kite token store file."""
     base = (data_dir or DATA_DIR) / _SECURE_DIRNAME
     return base / _TOKEN_FILENAME
+
+
+def kite_session_expiry(saved_at: datetime) -> datetime:
+    """Conservative 06:00 IST cutoff. Earlier server revocation is possible."""
+    local = timezone(timedelta(hours=5, minutes=30))
+    saved = saved_at.astimezone(local)
+    cutoff = datetime.combine(saved.date(), time(6), local)
+    return cutoff if saved < cutoff else cutoff + timedelta(days=1)
 
 
 def load_kite_access_token(*, data_dir: Path | None = None) -> str | None:
@@ -61,8 +70,16 @@ def load_kite_access_token(*, data_dir: Path | None = None) -> str | None:
             payload = None
         if isinstance(payload, dict):
             token = str(payload.get("access_token") or "").strip()
-            if token:
-                return token
+            if token and isinstance(payload.get("access_token"), str):
+                try:
+                    saved = datetime.fromisoformat(payload["saved_at"])
+                    now = datetime.now(UTC)
+                    if saved.tzinfo and saved <= now < kite_session_expiry(saved):
+                        return token
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    pass
+                log.warning("Kite session expired or timestamp invalid. Sign in again.")
+                return None
 
     legacy = (get_settings().kite_access_token or "").strip()
     if legacy:
@@ -93,13 +110,25 @@ def save_kite_access_token(token: str, *, data_dir: Path | None = None) -> Path:
         "access_token": cleaned,
         "saved_at": datetime.now(UTC).isoformat(),
     }
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    _restrict_permissions(path)
-    log.info(
-        "Kite access token saved to secure store: path={}, length={}",
-        path,
-        len(cleaned),
-    )
+    # An interrupted replacement must not destroy the previous working session.
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, mode="w", encoding="utf-8", delete=False
+    ) as f:
+        tmp = Path(f.name)
+        try:
+            _restrict_permissions(tmp)
+            f.write(json.dumps(payload, indent=2) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    log.info("Kite session saved to the local store.")
     return path
 
 

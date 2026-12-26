@@ -19,10 +19,14 @@ import pandas as pd
 
 from stock_platform.utils.logging import get_logger
 
-try:  # pragma: no cover - tests monkeypatch this when needed
-    from kiteconnect import KiteConnect
-except Exception:  # pragma: no cover
-    KiteConnect = None  # type: ignore[assignment]
+
+def _new_client(*, api_key):
+    """Delay SDK initialization (including the Windows reactor) until a client is requested."""
+    try:
+        from kiteconnect import KiteConnect as Client
+    except ImportError:
+        raise KiteProviderError("Install kiteconnect from requirements.txt") from None
+    return Client(api_key=api_key)
 
 
 log = get_logger(__name__)
@@ -54,15 +58,6 @@ def _clean(value: str | None) -> str:
     return (value or "").strip()
 
 
-def _mask(value: str | None) -> str:
-    cleaned = _clean(value)
-    if not cleaned:
-        return "<empty>"
-    if len(cleaned) <= 10:
-        return "<provided>"
-    return f"{cleaned[:4]}...{cleaned[-4:]}"
-
-
 def _kite_market_data_error(exc: Exception) -> str:
     """Return a safe, beginner-readable Kite market-data error."""
     error_type = type(exc).__name__
@@ -86,7 +81,9 @@ def _kite_market_data_error(exc: Exception) -> str:
 def kite_trading_symbol(symbol: str) -> str:
     """Convert app symbols like RELIANCE.NS into Kite trading symbols like RELIANCE."""
     cleaned = _clean(symbol).upper()
-    for suffix in (".NS", ".BO"):
+    if cleaned.endswith(".BO") or cleaned.startswith("BSE:"):
+        raise ValueError("BSE instrument unsupported")
+    for suffix in (".NS",):
         if cleaned.endswith(suffix):
             return cleaned[: -len(suffix)]
     if ":" in cleaned:
@@ -149,13 +146,9 @@ class KiteProvider:
         return ok
 
     def _client(self):
-        if KiteConnect is None:
-            raise KiteProviderError(
-                "kiteconnect package is not installed. Run: pip install -r requirements.txt"
-            )
         if not self.api_key:
             raise KiteProviderError("KITE_API_KEY is missing.")
-        client = KiteConnect(api_key=self.api_key)
+        client = _new_client(api_key=self.api_key)
         if self.access_token:
             client.set_access_token(self.access_token)
         return client
@@ -184,7 +177,7 @@ class KiteProvider:
         if not token:
             raise KiteProviderError("request_token is missing.")
 
-        log.info("Kite request token exchange attempted: request_token={}", _mask(token))
+        log.info("Kite session exchange requested.")
         try:
             session = self._client().generate_session(token, api_secret=self.api_secret)
         except Exception as exc:
@@ -199,7 +192,7 @@ class KiteProvider:
             log.warning("Kite session generated without an access_token.")
             raise KiteProviderError("Zerodha did not return an access_token.")
         self.set_access_token(access_token)
-        log.info("Kite access token generated successfully: access_token={}", _mask(access_token))
+        log.info("Kite session generated.")
         return {
             "ok": True,
             "message": "Zerodha access token generated",
@@ -209,7 +202,6 @@ class KiteProvider:
     def set_access_token(self, access_token: str) -> None:
         """Set an access token on this provider instance."""
         self.access_token = _clean(access_token) or None
-        log.info("Kite access token set on provider: access_token={}", _mask(self.access_token))
 
     def connection_test(self) -> dict[str, Any]:
         """Confirm authenticated market-data access without returning personal details."""
@@ -229,7 +221,12 @@ class KiteProvider:
 
         try:
             frame = self.get_ltp(["INFY"])
-            ok = not frame.empty and "ltp" in frame.columns
+            ok = (
+                len(frame) == 1
+                and frame.iloc[0].symbol == "INFY"
+                and frame.iloc[0].exchange == "NSE"
+                and 0 < float(frame.iloc[0].ltp) < float("inf")
+            )
             if ok:
                 log.info("Kite market-data connection test success.")
                 return {
@@ -264,7 +261,10 @@ class KiteProvider:
             return self._instrument_cache[normalized_exchange].copy()
 
         log.info("Kite instrument sync attempted: exchange={}", normalized_exchange)
-        rows = self._authenticated_client().instruments(normalized_exchange)
+        try:
+            rows = self._authenticated_client().instruments(normalized_exchange)
+        except Exception as exc:
+            raise KiteProviderError(_kite_market_data_error(exc)) from exc
         frame = pd.DataFrame(rows)
         columns = [
             "instrument_token",
@@ -297,9 +297,13 @@ class KiteProvider:
             (instruments["tradingsymbol"].astype(str).str.upper() == trading_symbol)
             & (instruments["exchange"].astype(str).str.upper() == exchange.upper())
         ]
-        if matches.empty:
+        if exchange.upper() == "NSE":
+            matches = matches.loc[
+                matches.instrument_type.eq("EQ") & matches.segment.isin(("NSE", "NSE-EQ"))
+            ]
+        if len(matches) != 1:
             log.warning(
-                "Kite instrument token unavailable: symbol={}, exchange={}",
+                "Kite instrument token unavailable or ambiguous: symbol={}, exchange={}",
                 trading_symbol,
                 exchange,
             )
@@ -347,7 +351,10 @@ class KiteProvider:
                 f"Zerodha historical candles response is missing columns: {', '.join(missing)}"
             )
         frame = frame[expected].copy()
-        frame["date"] = pd.to_datetime(frame["date"]).dt.tz_localize(None)
+        stamps = pd.DatetimeIndex(pd.to_datetime(frame["date"]))
+        if stamps.tz is not None:
+            stamps = stamps.tz_convert("Asia/Kolkata").tz_localize(None)
+        frame["date"] = stamps.normalize() if kite_interval == "day" else stamps
         frame = frame.sort_values("date").set_index("date")
         frame.index.name = "date"
         frame["adj_close"] = frame["close"]

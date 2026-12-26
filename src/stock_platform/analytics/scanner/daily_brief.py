@@ -39,6 +39,8 @@ class DailyResearchBrief:
     data_quality_actions: pd.DataFrame
     shortlist_actions: pd.DataFrame
 
+    comparable: bool | None = None
+
     @property
     def has_latest_scan(self) -> bool:
         return self.latest_run_id is not None
@@ -103,6 +105,9 @@ def build_daily_research_brief(
 
     return DailyResearchBrief(
         universe_name=universe_name,
+        comparable=bool(
+            not comparison.empty and not comparison.comparison_status.eq("withheld").any()
+        ),
         latest_run_id=int(latest.id) if latest else None,
         previous_run_id=int(previous.id) if previous else None,
         latest_run_at=latest.created_at if latest else None,
@@ -158,7 +163,7 @@ def _successful_rows(frame: pd.DataFrame) -> pd.DataFrame:
 def _score_change_series(frame: pd.DataFrame) -> pd.Series:
     if frame.empty or "score_change" not in frame.columns:
         return pd.Series([], dtype=float, index=frame.index)
-    return pd.to_numeric(frame["score_change"], errors="coerce").fillna(0)
+    return pd.to_numeric(frame["score_change"], errors="coerce")
 
 
 def _top_rows(
@@ -208,6 +213,8 @@ def daily_brief_headline(brief: DailyResearchBrief) -> str:
     if not brief.has_latest_scan:
         return f"No saved scan yet for {brief.universe_name}."
 
+    if brief.comparable is False:
+        return "Changes withheld. Session, batch, coverage or rules are not comparable."
     parts: list[str] = []
     new_opp = len(brief.new_opportunities)
     improvers = len(brief.improved)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 
 import pandas as pd
 from sqlalchemy import Engine, desc, select
 from sqlalchemy.orm import selectinload
 
 from stock_platform.analytics.scanner.universe_scanner import ScanResult
+from stock_platform.config import get_scoring_weights, get_thresholds_config, private_source
 from stock_platform.db import create_all_tables, get_engine, get_session
 from stock_platform.db.models import UniverseScanResult, UniverseScanRun
 
@@ -20,7 +22,7 @@ def save_universe_scan(
     lookback_days: int,
     min_score_filter: float | None = None,
     min_signals_filter: int | None = None,
-    source: str = "yfinance",
+    source: str = "unknown",
     note: str | None = None,
     engine: Engine | None = None,
 ) -> int:
@@ -36,6 +38,26 @@ def save_universe_scan(
     successful = sum(1 for row in results if row.error is None)
     failed = len(results) - successful
 
+    # Retain append-only run provenance in the existing text column.
+    sources = {r.price_source for r in results if not r.error}
+    if len(sources) == 1 and None not in sources:
+        source = next(iter(sources))
+    metadata = {
+        "version": "technical-2",
+        "coverage": {
+            r.symbol.upper(): {
+                "date": r.session_date,
+                "prior": r.prior_session,
+                "source": r.price_source,
+                "rows": r.confirmed_rows,
+                "history": r.history_signatures,
+            }
+            for r in results
+        },
+        "rules": [get_scoring_weights(), get_thresholds_config()],
+        "note": note,
+    }
+    note = json.dumps(metadata, sort_keys=True, default=str)
     with get_session(active_engine) as session:
         run = UniverseScanRun(
             universe_name=universe_name,
@@ -122,6 +144,91 @@ def compare_latest_universe_scans(
     return latest, previous, compare_universe_scan_runs(latest, previous)
 
 
+def _metadata(run):
+    if run is None:
+        return {}
+    try:
+        meta = json.loads(run.note or "{}")
+        if not isinstance(meta, dict) or not isinstance(meta.get("coverage"), dict):
+            return {}
+        if meta.get("version") == "technical-1":
+            # Still show legacy provenance. Counts alone cannot establish comparability.
+            return {
+                s: {"date": meta.get("date"), "source": v[0]}
+                for s, v in meta["coverage"].items()
+                if isinstance(v, list) and v
+            }
+        if meta.get("version") == "technical-2":
+            return {s: v for s, v in meta["coverage"].items() if isinstance(v, dict)}
+    except (ValueError, TypeError):
+        pass
+    return {}
+
+
+def _verified_run(run):
+    if not run or run.failed_symbols or run.requested_symbols != run.successful_symbols:
+        return None
+    try:
+        meta = json.loads(run.note or "{}")
+        if (
+            not isinstance(meta, dict)
+            or meta.get("version") != "technical-2"
+            or not meta.get("rules")
+        ):
+            return None
+        rows = _metadata(run)
+        if len(rows) != len(run.results) or len(rows) != run.requested_symbols or not rows:
+            return None
+        sessions = set()
+        for r in run.results:
+            row = rows[r.symbol]
+            if (
+                r.error
+                or r.composite_score is None
+                or r.technicals_score is None
+                or (row["source"] not in ("kite", "yfinance") and not private_source(row["source"]))
+                or type(row["rows"]) is not int
+                or row["rows"] < 2
+                or not isinstance(row["history"], list)
+                or len(row["history"]) != 3
+                or not all(isinstance(v, str) and len(v) == 64 for v in row["history"])
+            ):
+                return None
+            prior, last = date.fromisoformat(row["prior"]), date.fromisoformat(row["date"])
+            if prior >= last:
+                return None
+            sessions.add((prior, last))
+        if len(sessions) == 1:
+            return (sessions.pop(), meta["rules"], rows)
+    except (ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _comparable(latest, previous):
+    new, old = _verified_run(latest), _verified_run(previous)
+    if (
+        not new
+        or not old
+        or latest.universe_name != previous.universe_name
+        or latest.lookback_days != previous.lookback_days
+    ):
+        return False
+    (prior, _), rules, rows = new
+    (_, last), old_rules, prev = old
+    if prior != last or rules != old_rules or rows.keys() != prev.keys():
+        return False
+    for symbol, curr in rows.items():
+        before = prev[symbol]
+        growth = curr["rows"] - before["rows"]
+        if curr["source"] != before["source"] or growth not in (0, 1):
+            return False
+        # Expanding windows share all prior rows. Rolling windows drop the oldest.
+        if curr["history"][1] != before["history"][0 if growth else 2]:
+            return False
+    return True
+
+
 def compare_universe_scan_runs(
     latest: UniverseScanRun | None,
     previous: UniverseScanRun | None,
@@ -139,14 +246,14 @@ def compare_universe_scan_runs(
         )
 
     previous_frame = scan_storage_to_frame(previous)
-    if previous_frame.empty:
+    if previous_frame.empty or not _comparable(latest, previous):
         comparison = latest_frame.copy()
         comparison["previous_score"] = pd.NA
         comparison["score_change"] = pd.NA
         comparison["signal_count_change"] = pd.NA
-        comparison["new_active_signals"] = comparison["active_signals"]
+        comparison["new_active_signals"] = ""
         comparison["dropped_active_signals"] = ""
-        comparison["comparison_status"] = "new scan row"
+        comparison["comparison_status"] = "withheld"
         return comparison
 
     previous_lookup = previous_frame.set_index("symbol")
@@ -207,6 +314,9 @@ def scan_storage_to_frame(run: UniverseScanRun | None) -> pd.DataFrame:
 
     rows = [_model_to_row(row) for row in run.results]
     frame = pd.DataFrame(rows, columns=columns)
+    meta = _metadata(run)
+    frame["session_date"] = frame.symbol.map(lambda s: meta.get(s, {}).get("date"))
+    frame["price_source"] = frame.symbol.map(lambda s: meta.get(s, {}).get("source"))
     return frame.sort_values(
         by=["composite_score", "symbol"],
         ascending=[False, True],

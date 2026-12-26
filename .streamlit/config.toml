@@ -7,13 +7,13 @@
 # -----------------------------------------------------------------------------
 
 [theme]
-# Base palette — modern slate/indigo with a tight accent. Optimized for both
+# Base palette — modern slate/teal with a tight accent. Optimized for both
 # light and dark Streamlit modes; primary works on either.
 base = "light"
-primaryColor = "#2563EB"           # indigo-600 — calls to action, sliders
+primaryColor = "#087568"           # teal — calls to action, sliders
 backgroundColor = "#FFFFFF"        # main canvas
-secondaryBackgroundColor = "#F1F5F9"  # slate-100 — cards, expanders
-textColor = "#0F172A"              # slate-900 — strong contrast
+secondaryBackgroundColor = "#F3F6F8"  # slate-100 — cards, expanders
+textColor = "#152F43"              # slate-900 — strong contrast
 font = "sans serif"
 
 [server]

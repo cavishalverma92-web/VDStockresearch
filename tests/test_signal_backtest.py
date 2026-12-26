@@ -14,9 +14,7 @@ from stock_platform.analytics.backtest.signal_backtest import (
     BacktestSummary,
     TradeResult,
     _compute_summaries,
-    compute_portfolio_metrics,
     filter_events_by_index_membership,
-    portfolio_metrics_to_frame,
     run_signal_backtest,
     run_walk_forward_validation,
     summaries_to_frame,
@@ -98,7 +96,7 @@ def test_single_winning_trade_return():
         ]
     )
 
-    trades, summaries = run_signal_backtest(events, mock_provider, holding_days=20)
+    trades, summaries = study(events, mock_provider.get_ohlcv.return_value, holding_days=20)
 
     assert len(trades) == 1
     assert trades[0].return_pct == pytest.approx(12.0, abs=0.1)
@@ -136,7 +134,7 @@ def test_single_losing_trade_return():
         ]
     )
 
-    trades, summaries = run_signal_backtest(events, mock_provider, holding_days=20)
+    trades, summaries = study(events, mock_provider.get_ohlcv.return_value, holding_days=20)
 
     assert trades[0].return_pct == pytest.approx(-10.0, abs=0.1)
     assert summaries[0].win_count == 0
@@ -167,7 +165,7 @@ def test_no_future_bars_gives_none_return():
         ]
     )
 
-    trades, _ = run_signal_backtest(events, mock_provider, holding_days=20)
+    trades, _ = study(events, mock_provider.get_ohlcv.return_value, holding_days=20)
 
     assert len(trades) == 1
     assert trades[0].return_pct is None
@@ -182,14 +180,14 @@ def test_signal_backtest_can_filter_by_point_in_time_index_membership():
             {
                 "symbol": "RELIANCE.NS",
                 "signal": "MA Stack",
-                "event_date": date(2026, 5, 3),
+                "event_date": date(2026, 5, 4),
                 "active": True,
                 "close": 100.0,
             },
             {
                 "symbol": "OLD.NS",
                 "signal": "MA Stack",
-                "event_date": date(2026, 5, 3),
+                "event_date": date(2026, 5, 4),
                 "active": True,
                 "close": 100.0,
             },
@@ -204,13 +202,13 @@ def test_signal_backtest_can_filter_by_point_in_time_index_membership():
             session,
             index_name="Nifty 50",
             constituents=pd.DataFrame({"Symbol": ["RELIANCE"], "Series": ["EQ"]}),
-            effective_date=date(2026, 5, 3),
+            effective_date=date(2026, 5, 4),
         )
         session.commit()
 
-        trades, summaries = run_signal_backtest(
+        trades, summaries = study(
             events,
-            mock_provider,
+            mock_provider.get_ohlcv.return_value,
             holding_days=20,
             membership_session=session,
             index_name="Nifty 50",
@@ -228,14 +226,14 @@ def test_filter_events_by_index_membership_returns_excludable_frame():
             {
                 "symbol": "RELIANCE.NS",
                 "signal": "MA Stack",
-                "event_date": date(2026, 5, 3),
+                "event_date": date(2026, 5, 4),
                 "active": True,
                 "close": 100.0,
             },
             {
                 "symbol": "OLD.NS",
                 "signal": "MA Stack",
-                "event_date": date(2026, 5, 3),
+                "event_date": date(2026, 5, 4),
                 "active": True,
                 "close": 100.0,
             },
@@ -247,7 +245,7 @@ def test_filter_events_by_index_membership_returns_excludable_frame():
             session,
             index_name="Nifty 50",
             constituents=pd.DataFrame({"Symbol": ["RELIANCE"], "Series": ["EQ"]}),
-            effective_date=date(2026, 5, 3),
+            effective_date=date(2026, 5, 4),
         )
         session.commit()
 
@@ -278,7 +276,7 @@ def test_missing_entry_price_gives_none_return():
         ]
     )
 
-    trades, _ = run_signal_backtest(events, mock_provider, holding_days=20)
+    trades, _ = study(events, mock_provider.get_ohlcv.return_value, holding_days=20)
     assert trades[0].return_pct is None
 
 
@@ -311,7 +309,7 @@ def test_mfe_mae_computed_correctly():
         ]
     )
 
-    trades, _ = run_signal_backtest(events, mock_provider, holding_days=20)
+    trades, _ = study(events, mock_provider.get_ohlcv.return_value, holding_days=20)
     assert trades[0].mfe_pct == pytest.approx(15.0, abs=0.1)
     assert trades[0].mae_pct == pytest.approx(-5.0, abs=0.1)
 
@@ -370,6 +368,10 @@ def test_trades_to_frame_has_expected_columns():
         "mfe_pct",
         "mae_pct",
         "holding_days",
+        "status",
+        "reason",
+        "known_at",
+        "source",
     ]
     assert frame["return_pct"][0] == pytest.approx(6.0)
 
@@ -403,25 +405,19 @@ def test_empty_summaries_returns_empty_frame():
     assert frame.empty
 
 
-def test_portfolio_metrics_compute_core_risk_stats():
-    trades = [
-        TradeResult("A.NS", "sig", date(2020, 1, 1), 100, date(2020, 1, 21), 110, 10, 12, -2, 20),
-        TradeResult("B.NS", "sig", date(2020, 2, 1), 100, date(2020, 2, 21), 95, -5, 4, -7, 20),
-        TradeResult("A.NS", "sig", date(2020, 3, 1), 100, None, None, None, None, None, 20),
-    ]
+def study(events, frame, **kwargs):
+    from stock_platform.analytics.session_bars import SessionGrid
 
-    metrics = compute_portfolio_metrics(trades)
-    frame = portfolio_metrics_to_frame(metrics)
-
-    assert metrics.total_signals == 3
-    assert metrics.completed_trades == 2
-    assert metrics.pending_trades == 1
-    assert metrics.absolute_return_pct == pytest.approx(4.5, abs=0.1)
-    assert metrics.win_rate_pct == pytest.approx(50)
-    assert metrics.max_drawdown_pct is not None
-    assert metrics.turnover == 2
-    assert metrics.unique_symbols == 2
-    assert "Max drawdown %" in set(frame["metric"])
+    if frame.empty:
+        return run_signal_backtest(events, {})
+    dates = tuple(frame.index.date)
+    prices = {s: frame.assign(source="kite", fetched_at=frame.index) for s in events.symbol}
+    grid = SessionGrid(
+        dates, dates[-1], {s: {"kite": "raw"} for s in prices}, {s: {} for s in prices}, "kite"
+    )
+    return run_signal_backtest(
+        events.assign(source="kite", observed_at=events.event_date), prices, grid=grid, **kwargs
+    )
 
 
 def test_walk_forward_validation_compares_train_and_validation_windows():
@@ -433,6 +429,8 @@ def test_walk_forward_validation_compares_train_and_validation_windows():
         TradeResult("B.NS", "other", date(2023, 3, 1), 100, date(2023, 3, 21), 90, -10, 2, -12, 20),
     ]
 
+    for t in trades:
+        t.known_at = t.exit_date
     frame = run_walk_forward_validation(trades, train_years=3, validate_years=1)
 
     assert not frame.empty
@@ -440,3 +438,109 @@ def test_walk_forward_validation_compares_train_and_validation_windows():
     assert sig_row["train_trades"] == 3
     assert sig_row["validate_trades"] == 1
     assert sig_row["performance_drift_pct"] < 0
+
+
+@pytest.mark.parametrize("n", [0, 2, 19, 20, 21])
+def test_exact_horizon(n):
+    dates = pd.bdate_range("2026-01-05", periods=n + 1)
+    frame = _make_price_frame(dates, ([100, 105] + [110] * 19 + [150])[: n + 1])
+    events = pd.DataFrame(
+        [dict(symbol=s, signal="sig", event_date=dates[0], close=100) for s in ("A.NS", "B.NS")]
+    )
+    outcomes, stats = study(events, frame)
+    t = outcomes[0]
+    if n < 20:
+        assert (
+            t.status == "pending" and t.exit_date is t.mfe_pct is t.mae_pct is t.return_pct is None
+        )
+    else:
+        assert t.exit_date == dates[20].date()
+        assert stats[0].avg_return_pct == pytest.approx(10)
+        assert stats[0].total_trades == 2
+        assert "absolute_return_pct" not in summaries_to_frame(stats)
+
+
+def test_cutoff_purges_late_exit_and_knowledge():
+    def trade(d, e, k):
+        return TradeResult(
+            "A",
+            "sig",
+            date.fromisoformat(d),
+            100,
+            date.fromisoformat(e),
+            110,
+            10,
+            10,
+            0,
+            20,
+            known_at=date.fromisoformat(k),
+        )
+
+    rows = [
+        trade("2021-01-01", "2021-02-02", "2021-02-02"),
+        trade("2023-12-31", "2024-01-20", "2024-01-20"),
+        trade("2023-08-01", "2023-09-01", "2024-01-10"),
+        trade("2024-03-01", "2024-04-01", "2024-04-01"),
+        trade("2025-03-01", "2025-04-01", "2025-04-01"),
+    ]
+    windows = run_walk_forward_validation(rows)
+    assert windows.iloc[0].train_end == date(2024, 1, 1)
+    assert windows.iloc[0].train_trades == 1
+    assert windows.iloc[0].validate_end < windows.iloc[1].validate_start
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "gap",
+        "access",
+        "split",
+        "discontinuity",
+        "late",
+        "zero",
+        "infinite",
+        "duplicate",
+        "unknown",
+        "no basis",
+    ],
+)
+def test_no_partial_statistics(fault):
+    from stock_platform.analytics.session_bars import SessionGrid
+
+    dates = pd.bdate_range("2026-01-05", periods=21)
+    days = tuple(dates.date)
+    frame = _make_price_frame(dates, [100.0] * 21).assign(source="kite", fetched_at=dates)
+    event = dict(
+        symbol="A.NS",
+        signal="sig",
+        close=100,
+        event_date=days[0],
+        source="kite",
+        observed_at=days[0],
+    )
+    actions = {}
+    grid = SessionGrid(days, days[-1], {"A.NS": {"kite": "raw"}}, {"A.NS": actions}, "kite")
+    if fault == "gap":
+        frame = frame.drop(dates[2])
+    if fault == "split":
+        actions[days[10]] = None
+    if fault == "discontinuity":
+        frame.loc[dates[10] :, ["open", "high", "low", "close"]] = 50
+    if fault == "late":
+        event["observed_at"] = days[1]
+    if fault == "zero":
+        event["close"] = 0
+    if fault == "infinite":
+        frame.loc[dates[-1], "close"] = float("inf")
+    if fault == "duplicate":
+        frame = pd.concat([frame, frame.tail(1)])
+    if fault == "unknown":
+        grid = None
+    if fault == "no basis":
+        grid.basis.clear()
+    prices = {} if fault == "access" else {"A.NS": frame}
+    trades, stats = run_signal_backtest(pd.DataFrame([event]), prices, grid=grid)
+    t = trades[0]
+    assert t.status == ("unresolved" if fault == "split" else "unavailable")
+    assert t.reason and t.exit_price is t.return_pct is t.mae_pct is t.mfe_pct is None
+    assert stats[0].total_trades == 0

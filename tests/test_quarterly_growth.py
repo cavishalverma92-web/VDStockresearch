@@ -56,3 +56,10 @@ def test_quarterly_growth_handles_zero_denominator():
     ]
     out = calculate_quarterly_growth(snaps)
     assert out["revenue_yoy"] is None  # zero denominator → None
+
+
+def test_missing_second_quarter():
+    assert (
+        calculate_quarterly_growth([_q(2025, 1, 100, 10), _q(2025, 3, 120, 11)])["revenue_qoq"]
+        is None
+    )

@@ -171,11 +171,30 @@ def test_compare_latest_universe_scans_marks_score_and_signal_changes() -> None:
     assert latest is not None
     assert previous is not None
     assert latest.id == latest_id
-    reliance = comparison[comparison["symbol"] == "RELIANCE.NS"].iloc[0]
-    assert reliance["previous_score"] == 60.0
-    assert reliance["score_change"] == 12.0
-    assert reliance["signal_count_change"] == 1.0
-    assert reliance["new_active_signals"] == "RSI 60 Momentum Continuation"
-    assert reliance["comparison_status"] == "improved"
-    infy = comparison[comparison["symbol"] == "INFY.NS"].iloc[0]
-    assert infy["comparison_status"] == "new symbol"
+    assert comparison.score_change.isna().all()
+    assert comparison.comparison_status.eq("withheld").all()
+
+
+def test_comparable_sessions_only():
+    from dataclasses import replace
+    from datetime import date
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    compared = False
+    for d in (6, 7, 7):
+        row = replace(
+            _result_with_signals("A.NS", 60 if d == 6 else 72, ["A"] if d == 6 else ["A", "B"]),
+            session_date=date(2026, 1, d),
+            prior_session=date(2026, 1, d - 1),
+            price_source="kite",
+            confirmed_rows=250,
+            # The second scan drops the oldest session and adds one new session.
+            history_signatures=("a" * 64, "b" * 64 if d == 6 else "c" * 64, "c" * 64),
+        )
+        save_universe_scan(universe_name="sample", results=[row], lookback_days=365, engine=engine)
+        _, _, frame = compare_latest_universe_scans("sample", engine=engine)
+        if d == 7 and frame.iloc[0].comparison_status != "withheld":
+            assert frame.iloc[0].score_change == 12 and frame.iloc[0].new_active_signals == "B"
+            compared = True
+    assert compared and frame.score_change.isna().all()

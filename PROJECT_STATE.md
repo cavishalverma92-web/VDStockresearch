@@ -4,7 +4,74 @@
 
 ---
 
-## Current phase
+## 26 December 2026 | Sprint 2.4 operating scenarios and watch prices
+
+[Financial Research](README.md#financial-research) compares three cases per company using the same dated close. Reliance uses segment values, IT uses cash flow and each bank uses capital-constrained distributions plus incremental group earnings. The private Scenarios_2026_12.json file and earlier inputs are checksum-verified. Watchlist shows the filtered base levels without changing notes. Independent recalculation covered 15 values, 15 margins and 45 review prices. The previous model remains available. These valuations have no effect on scores, price ingestion, backtests or alerts. Refresh the filings and reassess assumptions before changing the review date.
+
+## 26 December 2026 | Sprint 2.3 historical multiples and fair value
+
+[Financial Research](README.md#financial-research) adds a private Fair value tab for all five companies. Historical ranges use 38 earlier semiannual observations and exclude the five 24 December 2026 comparisons. All 43 closes were matched against NSE EQ. Separate corporate earnings and bank residual income models use the September accounts and show margins of safety at three required returns. The 12% case is an assumption. No price history was imported and scoring, backtests and the production app remain independent of these estimates.
+
+## 26 December 2026 | Sprint 2.2 trends and valuation
+
+[Financial Research](README.md#financial-research) adds a local Trends & valuation tab for the five reviewed issuers. The history covers FY22–26. The valuation compares 24 December 2025 and 2026 using the respective September disclosures. There are separate bank measures, explicit merger and buyback treatment and a session-only price scenario. The private valuation file is ignored by Git. No changes to scores, market data sourcing, the real database or backtests. The isolated suites passed 640 regression checks with one POSIX-only skip and 31 acceptance checks.
+
+## 26 December 2026 | Sprint 2.1 business quality
+
+[Financial Research](README.md#financial-research) now includes a Business quality tab. The same five-company sample uses separate consolidated corporate and standalone bank comparisons through September 2026. The additional local disclosure file is checksum-verified and ignored by Git. The view checks reported profits, cash movements and bank ratios against the previous review and keeps reported results accessible if the quality file is unavailable. Issuer notes cover prior-period differences, including ICICI Bank capital and TCS assets. No changes to scoring, databases, providers or scheduled diagnostics.
+
+## 26 December 2026 | Sprint 2.0 financial research
+
+[Financial Research](README.md#financial-research) uses a separate, checksum-verified local snapshot of selected issuer figures through September 2026. Five fiscal years and eight quarters per company. FY26 income and profit reconcile. Infosys first-half FY27 revenue differs by ₹1 crore from the sum of reported quarters. Keep older provider rows unverified due to currency, reporting scope and excise differences. No database, scoring, provider or scheduling changes. The disclosure snapshot stays outside Git and is unavailable in production. Review publication dates, revisions and coverage before any historical model use.
+
+## 26 December 2026 | Investment research brief
+
+Market Today now shows the leading contribution and first risk for the displayed sample. Stock Research opens with a [saved score explanation](README.md#reading-the-research-brief), signal changes, a long-term price test and separate issuer-specific filing prompts. The five business examples are hypotheses only. Active watchlist notes remain local. No new provider, database migration, scoring weight or user-data change.
+
+## 26 December 2026 | Daily review interface
+
+Market Today distinguishes the comparable sample from the newest stored row. Navigation, ticker search, the watchlist editor, chart controls, scanner filters and Data Health now follow the [daily review](README.md#daily-review) procedure. Private imports have separate preview and confirmed save actions. A synthetic second-day rehearsal exposed a false conflict when incoming exchange and series fields were combined with saved rows lacking those columns. The preview now compares the shared storage fields after checking all incoming instrument metadata. No change to score calculations, credentials or the real database.
+
+## Sprint 1.6 | Controlled private imports, 25 December 2026
+
+The [private batch](docs/DAILY_REFRESH.md) requires a matching preview and uses an atomic SQLite transaction. No changes to the personal dataset or schema. The reviewed session calendar extends through January 2027, while personal evidence remains dated 24 December. The three historical bank identity exceptions are diagnostic only.
+
+TejHQ passed 1,500 EQ row checks over 30 dates for the updated 50-name sample. Only the 24 December bars were compared across all 50 with NSE MCP. TejHQ lacks confirmed exchange permissions. Keep ingestion disabled. A bounded, device-local diagnostic is scheduled for future publications starting with 28 December. It cannot promote evidence or authorize imports. No Kite check is scheduled.
+
+## Sprint 1.4 | Private EOD and on-demand verification
+
+Daily Kite login is optional. See [private refresh](docs/DAILY_REFRESH.md) for the five-company pilot. Upstox requires an Analytics Token. The alternative is an authorized local CSV. The two adapters have synthetic coverage. Live ingestion awaits access and source-basis review. NSE MCP is an on-demand comparison only. The reviewed sample still ends 24 December 2026. The calendar validator covers dates through 31 December 2026. Extend it before using later dates. The earlier Kite check schedule was cancelled. No replacement was scheduled.
+
+## Sprint 1.3 · supervised refresh
+
+The daily Yahoo adapter now requests the inclusive final day. The EOD writer skips matching Yahoo repeats on reviewed dates while preserving genuine discrepancies for investigation. SQLite connections enforce foreign keys. Annual and quarterly provider imports create an inactive parent reference when needed. No schema migration, credentials, weights or schedule changes.
+
+The supervised check uses a fixed 266-session window ending 24 December 2026. Yahoo history alone missed the final date and two Sundays. Reviewed supplements retain their own provenance. Two historical closes were checked in sequence. This does not establish unattended reliability. The local evidence, price records and backup belong outside Git. See [the close procedure](docs/DAILY_REFRESH.md).
+
+## Sprint 1.2 · historical review
+
+The resolver checks quote precision on the original share basis and preserves fractional adjusted prices. Volume still requires agreement. The reviewed calendar checks the interval from 1 April 2025 through 25 December 2026, including exceptional sessions. Final publication and instrument coverage still require private evidence. No scheduled refresh or new provider is enabled.
+
+Historical corrections use a distinct source and require explicit basis approval. Reconstructed composite scores use Technical v3 evidence. The desk withholds stale scores and duplicate v3 candidates. A repeat split feed cannot silently duplicate a matching bonus factor. See [the close procedure](docs/DAILY_REFRESH.md) for verification limits. Preserve the SQLite backup before any further repairs. No weight, threshold or migration change.
+
+## Sprint 1.1 · integrity follow-up
+
+The local patch addresses the offline audit. Read [the close procedure](docs/DAILY_REFRESH.md) before refreshing. No schema, scoring weight or threshold change. Provisional observations use a distinct source. Technical v2 score evidence is stored in the existing reasons list and row-level scan evidence in the run note. Legacy records with insufficient proof cannot support current comparisons. First signal captures remain immutable during repeated views. The unique key does not support a history of revisions.
+
+The new close-integrity tests cover correction and recovery, repeated direct scans, action and delisting checks, immutable signal observations and quarterly CSV/XLSX reimports. The earlier five-name backup test now also verifies that all five eligible scores survive reopening. Synthetic results only. No real-data validation, publication, scheduled jobs or NSE pilot. Earlier entries below describe prior work.
+
+## Sprint 1 · private close review
+
+Work is local against main at 60b6b6cfa071a254f3d26a58152f00da69ea8368. The entries below this section are historical. The current scope is a single-user Streamlit and SQLite research desk. No change to weights, rule thresholds, historical migrations or the personal database. No live market or account access, NSE pilot, scheduler, alerts, release or publication.
+
+- See [the new operating procedure](docs/DAILY_REFRESH.md). The default is dated history. The optional private session file is an operator assertion, with no automatic validation of exchange publication or rights. Supply complete reviewed inputs or keep results withheld.
+- The SDK initializes on client request. All nine Streamlit entry points are exercised in separate interpreters. Direct research and the technical screen are separate from the saved session sample. Accounts remain source-labelled and unapproved. Verified event dates and account approval records are still missing. Prior scan rows have no comparable provenance. New runs record scope, rules, dates and coverage in the existing note field.
+- The legacy event study uses saved prices, an exact horizon, explicit exclusions and a cutoff for outcome availability. It cannot establish historical tradability, portfolio performance, strategy confidence accuracy or survivorship-free results.
+- An offline five-name SQLite rehearsal interrupted after two, retried, repeated, restarted and restored an online backup. Price, technical and score counts were stable on repeat. Integrity, foreign keys, revision and all table counts matched on restoration. This does not establish recovery of a personal database.
+- Python 3.12.10 on Windows, clean source copies only. Baseline cold collection failed on two circular imports. Continuing gave 394 passes, one skip, four warnings and two collection errors. Cold acceptance suite after repair passed 458 tests in 114.05 seconds, including 15 fresh processes. One POSIX-only permission test skipped on Windows and four existing utcnow warnings remain. Ruff check passed and 178 files passed target formatting. Whole-tree formatting still flags the two existing live-source scripts. The project environment lacks openpyxl. XLSX tests used an isolated copy of 3.1.5. Use CSV until the declared Excel reader is available locally.
+- Rollback is source only. Check each reviewed reverse patch and apply in order 5, 4, 3, 2, 1, stopping to reconcile any intervening edits. Never reset the worktree or downgrade SQLite. The old program cannot verify the newer evidence.
+
+## Previous phase
 
 **Phase 9 - Multi-page research workspace and data-health foundation** *(in progress)*
 
@@ -331,8 +398,11 @@
 
 | Source | Status | Used for | Notes |
 |---|---|---|---|
-| Zerodha Kite Connect | preferred when configured | Market data + instrument metadata | Preferred provider for instrument master, token mapping, historical candles, LTP, OHLC, and quotes. No holdings, positions, funds, margins, orders, trades, or profile display are enabled. |
-| yfinance | connected fallback | OHLCV prices | Used automatically when Kite is not configured, token is missing/expired, Kite fails, instrument token is missing, validation fails, or `MARKET_DATA_PROVIDER=yfinance`. |
+| Upstox | setup required | Private NSE EQ candles | Five verified instrument keys. Use the Analytics Token locally. |
+| Licensed CSV | optional | Private NSE EQ candles | Explicit supplier and storage rights confirmation required. |
+| NSE MCP | on demand | Informational comparison | No retention, automated ingestion or scoring. |
+| Zerodha Kite Connect | optional | Market data and metadata | Select explicitly for local EOD. No trading or portfolio access. |
+| yfinance | legacy and demo | OHLCV | Prior evidence retains its source. No automatic substitution in private EOD. |
 | local SQLite DB | connected | Persisted fundamentals cache | `fundamentals_annual` and `fundamentals_quarterly` store source-tagged rows from refresh jobs |
 | yfinance | connected fallback | Fundamentals | Used for live/cache fallback; Indian coverage can be incomplete and must show missing-data warnings |
 | local CSV | connected | Fundamentals sample/template | Safe fallback bridge; sample rows are placeholders, not verified source data |
@@ -371,7 +441,7 @@
 - Financial-sector rules prevent irrelevant industrial warnings. Manual banking metrics can now be entered through `data/sample/banking_fundamentals_template.csv`, but real values still need audited source entry and later official/provider automation.
 - Live yfinance symbols can be stale or unavailable even when a seed universe contains them. The UI now explains this, but the universe files still need periodic official refresh and symbol-change review.
 - yfinance can occasionally return an incomplete latest OHLC row. The provider now drops incomplete rows, so the chart may show the most recent fully usable trading day rather than the newest partially broken row.
-- Zerodha Kite Connect is now the preferred market-data provider only when configured and usable. It does not show or fetch portfolio holdings, positions, funds, margins, orders, trades, or profile details. yfinance remains the automatic fallback.
+- Local daily sources are selected with EOD_PROVIDER. Earlier implementation notes below are historical.
 
 ---
 

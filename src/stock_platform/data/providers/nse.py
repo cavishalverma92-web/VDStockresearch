@@ -77,7 +77,9 @@ _DEFAULT_DAYS = 30  # calendar days to look back for delivery data
 
 def _nse_symbol(yahoo_symbol: str) -> str:
     """Strip exchange suffix: 'RELIANCE.NS' → 'RELIANCE'."""
-    return yahoo_symbol.upper().split(".")[0]
+    if yahoo_symbol.strip().upper().endswith(".BO"):
+        raise ValueError("BSE instrument unsupported")
+    return yahoo_symbol.upper().removesuffix(".NS")
 
 
 def _candidate_trading_dates(n_calendar_days: int) -> list[date]:

@@ -4,8 +4,8 @@ Source-aware UPSERT keyed on the table-level UniqueConstraints:
 - annual: ``(symbol, fiscal_year, source)``
 - quarterly: ``(symbol, fiscal_year, fiscal_quarter, source)``
 
-Columns absent from the incoming frame are left ``NULL``; columns present
-overwrite existing values for the same key. This lets a second provider
+On update, omitted and blank amounts preserve the saved value. Supplied amounts
+replace existing values for the same key. This lets a second provider
 (e.g. Screener) coexist with yfinance — both rows live in the table and
 the summary layer can compare or pick a preferred source.
 """
@@ -14,12 +14,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from math import isfinite
 
 import pandas as pd
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from stock_platform.db.models import FundamentalsAnnual, FundamentalsQuarterly, utc_now
+from stock_platform.db.models import (
+    FundamentalsAnnual,
+    FundamentalsQuarterly,
+    StockUniverse,
+    utc_now,
+)
 from stock_platform.utils.logging import get_logger
 
 log = get_logger(__name__)
@@ -70,6 +76,24 @@ _QUARTERLY_NUMERIC_COLUMNS = (
 )
 
 
+def _ensure_parent(session: Session, symbol: str) -> None:
+    """Give provider rows a parent without asserting membership or tradability."""
+    if session.scalar(select(StockUniverse.id).where(StockUniverse.symbol == symbol)) is None:
+        parent = StockUniverse(
+            symbol=symbol,
+            name=symbol,
+            active=False,
+            exchange="BSE"
+            if symbol.endswith(".BO")
+            else "NSE"
+            if symbol.endswith(".NS")
+            else "unknown",
+            source="fundamentals_reference",
+        )
+        session.add(parent)
+        session.flush([parent])
+
+
 def upsert_fundamentals_annual(
     session: Session,
     symbol: str,
@@ -100,17 +124,23 @@ def upsert_fundamentals_annual(
     updated = 0
     skipped = 0
     now = utc_now()
-    source_url = _first_str(frame, "source_url")
 
+    parent_checked = False
     for raw in frame.to_dict(orient="records"):
+        url = raw.get("source_url")
+        source_url = None if pd.isna(url) else str(url).strip() or None
         fy = _safe_int(raw.get("fiscal_year"))
         if fy is None:
             skipped += 1
             continue
         values = {col: _safe_float(raw.get(col)) for col in _ANNUAL_NUMERIC_COLUMNS}
+        if not parent_checked:
+            _ensure_parent(session, cleaned)
+            parent_checked = True
         period_end = _safe_date(raw.get("period_end"))
         currency = str(raw.get("currency") or "INR")
 
+        key = fy
         if fy in existing:
             session.execute(
                 update(FundamentalsAnnual)
@@ -120,11 +150,11 @@ def upsert_fundamentals_annual(
                     FundamentalsAnnual.fiscal_year == fy,
                 )
                 .values(
-                    period_end=period_end,
+                    period_end=period_end or existing[key].period_end,
                     currency=currency,
-                    source_url=source_url,
+                    source_url=source_url or existing[key].source_url,
                     fetched_at=now,
-                    **values,
+                    **{k: v for k, v in values.items() if v is not None},
                 )
             )
             updated += 1
@@ -185,18 +215,24 @@ def upsert_fundamentals_quarterly(
     updated = 0
     skipped = 0
     now = utc_now()
-    source_url = _first_str(frame, "source_url")
 
+    parent_checked = False
     for raw in frame.to_dict(orient="records"):
+        url = raw.get("source_url")
+        source_url = None if pd.isna(url) else str(url).strip() or None
         fy = _safe_int(raw.get("fiscal_year"))
         fq = _safe_int(raw.get("fiscal_quarter"))
         if fy is None or fq is None or not (1 <= fq <= 4):
             skipped += 1
             continue
         values = {col: _safe_float(raw.get(col)) for col in _QUARTERLY_NUMERIC_COLUMNS}
+        if not parent_checked:
+            _ensure_parent(session, cleaned)
+            parent_checked = True
         period_end = _safe_date(raw.get("period_end"))
         currency = str(raw.get("currency") or "INR")
 
+        key = (fy, fq)
         if (fy, fq) in existing:
             session.execute(
                 update(FundamentalsQuarterly)
@@ -207,11 +243,11 @@ def upsert_fundamentals_quarterly(
                     FundamentalsQuarterly.fiscal_quarter == fq,
                 )
                 .values(
-                    period_end=period_end,
+                    period_end=period_end or existing[key].period_end,
                     currency=currency,
-                    source_url=source_url,
+                    source_url=source_url or existing[key].source_url,
                     fetched_at=now,
-                    **values,
+                    **{k: v for k, v in values.items() if v is not None},
                 )
             )
             updated += 1
@@ -362,9 +398,12 @@ def _safe_float(value: object) -> float | None:
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
     try:
-        return float(value)  # type: ignore[arg-type]
+        number = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
+    if not isfinite(number):
+        raise ValueError("Nonfinite statement value")
+    return number
 
 
 def _safe_int(value: object) -> int | None:
@@ -379,6 +418,8 @@ def _safe_int(value: object) -> int | None:
 def _safe_date(value: object) -> date | None:
     if value is None:
         return None
+    if pd.isna(value):
+        return None
     if isinstance(value, date):
         return value
     try:
@@ -388,12 +429,3 @@ def _safe_date(value: object) -> date | None:
     if ts is pd.NaT or ts is None or pd.isna(ts):
         return None
     return ts.date()
-
-
-def _first_str(frame: pd.DataFrame, column: str) -> str | None:
-    if column not in frame.columns:
-        return None
-    values = frame[column].dropna()
-    if values.empty:
-        return None
-    return str(values.iloc[0])

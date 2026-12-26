@@ -7,11 +7,7 @@ import time
 import streamlit as st
 
 from stock_platform.analytics.scanner import (
-    build_daily_research_brief,
     compare_latest_universe_scans,
-    daily_brief_freshness,
-    daily_brief_headline,
-    daily_brief_table,
     list_available_universes,
     load_universe,
     save_universe_scan,
@@ -35,9 +31,32 @@ def _batch_range(symbols: list[str], start_at: int, batch_size: int) -> tuple[li
 
 
 render_page_shell(
-    "Top Opportunities",
-    "Run the score and signal pipeline across a chosen universe. Research aid only.",
+    "Technical Screen",
+    "Request prices from the selected provider and compare technical signals within one batch.",
 )
+
+st.caption(
+    "The audit filter uses neutral values for missing accounts, flows and events. Technical scores use price, volume and signals. Only the selected stocks are ranked."
+)
+
+
+def technical_view(frame):
+    columns = [
+        "symbol",
+        "session_date",
+        "price_source",
+        "technicals",
+        "active_signal_count",
+        "active_signals",
+        "last_close",
+        "rsi_14",
+        "ma_stack",
+        "data_quality_warnings",
+    ]
+    return frame.reindex(columns=columns).sort_values(
+        ["technicals", "symbol"], ascending=[False, True]
+    )
+
 
 universes = list_available_universes()
 if not universes:
@@ -100,7 +119,7 @@ with col1:
         key="top_opportunities_universe",
     )
 with col2:
-    min_score = st.slider("Min score", 0, 100, 60, 5)
+    min_score = st.slider("Min audit score", 0, 100, 0, 5)
 with col3:
     min_signals = st.slider("Min active signals", 0, 7, 1)
 
@@ -192,16 +211,8 @@ if st.button("Run universe scan", type="primary", disabled=not scan_tickers):
         "duration_s": duration,
         "batch": f"{batch_from}-{batch_to}",
     }
-    research_pick_button(filtered, key="top_opportunities_live")
-    st.download_button(
-        "Download scan CSV",
-        data=frame.to_csv(index=False),
-        file_name=f"{universe}_scan.csv",
-        mime="text/csv",
-    )
-
 latest_run, previous_run, comparison = compare_latest_universe_scans(universe)
-st.subheader("Latest Saved Scan")
+st.subheader("Latest saved scan")
 if latest_run is None:
     st.info("No saved scan yet for this universe.")
 else:
@@ -210,61 +221,58 @@ else:
     m2.metric("Saved rows", latest_run.requested_symbols)
     m3.metric("Successful", latest_run.successful_symbols)
     m4.metric("Failed", latest_run.failed_symbols)
-    success = comparison[comparison["error"].isna()].head(50)
-    research_pick_button(success, key="top_opportunities_saved")
-    st.download_button(
-        "Download latest saved scan CSV",
-        data=comparison.to_csv(index=False),
-        file_name=f"{universe}_latest_saved_scan.csv",
-        mime="text/csv",
+    success = comparison[comparison.error.isna()]
+    visible = success[
+        (success["composite_score"].fillna(0) >= min_score)
+        & (success["active_signal_count"].fillna(0) >= min_signals)
+    ]
+    st.caption(
+        f"Showing {len(visible)} of {len(success)} successful rows. Change the filters above without running another scan."
     )
-
-st.divider()
-
-# --- Daily Research Brief (moved from Market Today) ---------------------------
-st.subheader("Daily Research Brief")
-st.caption("Universe-level diff against the previous saved scan.")
-
-brief_min_score = st.slider("Brief opportunity score", 0, 100, 60, 5, key="brief_min_score")
-brief = build_daily_research_brief(universe, min_opportunity_score=float(brief_min_score))
-
-if not brief.has_latest_scan:
-    st.info("No saved scan yet. Run a scan above to populate the brief.")
-else:
-    status, age = daily_brief_freshness(brief.latest_run_at)
-    st.markdown(f"**{daily_brief_headline(brief)}**")
-    if status == "fresh":
-        st.success(f"Latest scan is fresh: {age}.")
-    elif status == "aging":
-        st.warning(f"Latest scan is {age}. Consider refreshing.")
+    if not visible.empty:
+        research_pick_button(
+            technical_view(visible), key=f"technical_{latest_run.id}_{min_score}_{min_signals}"
+        )
+        st.download_button(
+            "Download visible results",
+            data=technical_view(visible).to_csv(index=False),
+            file_name=f"{universe}_scan.csv",
+            mime="text/csv",
+        )
+    elif len(success):
+        st.info(
+            "No rows match these filters. Reduce the minimum score or signal count to see more."
+        )
     else:
-        st.warning(f"Latest scan is {age}. Run a fresh scan before relying on new decisions.")
-
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Run", f"#{brief.latest_run_id}")
-    m2.metric("Successful", brief.successful_symbols)
-    m3.metric("Failed", brief.failed_symbols)
-    m4.metric("Avg score", "N/A" if brief.average_score is None else f"{brief.average_score:.1f}")
-    m5.metric("Top score", "N/A" if brief.top_score is None else f"{brief.top_score:.1f}")
-
-    tabs = st.tabs(["New opportunities", "Score movers", "New signals", "Action queue"])
-    with tabs[0]:
-        research_pick_button(daily_brief_table(brief.new_opportunities), key="brief_new_opps")
-    with tabs[1]:
-        improved = daily_brief_table(brief.improved)
-        weakened = daily_brief_table(brief.weakened)
-        left, right = st.columns(2)
-        with left:
-            st.markdown("##### Improved")
-            research_pick_button(improved, key="brief_improved")
-        with right:
-            st.markdown("##### Weakened")
-            research_pick_button(weakened, key="brief_weakened")
-    with tabs[2]:
-        research_pick_button(daily_brief_table(brief.new_signals), key="brief_new_signals")
-    with tabs[3]:
-        action_frame = daily_brief_table(brief.data_quality_actions, limit=15)
-        if action_frame.empty:
-            st.success("No saved-scan data-quality action rows.")
-        else:
-            st.dataframe(action_frame, width="stretch", hide_index=True)
+        st.warning("No stocks passed the provider checks. Review the failures below.")
+    if latest_run.failed_symbols:
+        st.warning("Incomplete sample. Excluded symbols follow.")
+        st.dataframe(comparison.loc[comparison.error.notna(), ["symbol", "error"]], hide_index=True)
+    if comparison.empty or comparison.comparison_status.eq("withheld").any():
+        st.info(
+            "Changes withheld. Need matching complete batches on consecutive confirmed sessions with the same rules, sources, coverage and lookback."
+        )
+    else:
+        st.caption(f"Signal changes from scan #{previous_run.id} to #{latest_run.id}")
+        st.dataframe(
+            comparison[["symbol", "new_active_signals", "dropped_active_signals"]], hide_index=True
+        )
+    with st.expander("Legacy audit detail · missing inputs use placeholders"):
+        st.caption(
+            f"Saved {latest_run.created_at}. Blank dates mean the price session is unverified."
+        )
+        audit = comparison.reindex(
+            columns=[
+                "symbol",
+                "session_date",
+                "price_source",
+                "composite_score",
+                "previous_score",
+                "score_change",
+                "comparison_status",
+            ]
+        ).rename(columns={"composite_score": "legacy audit"})
+        st.dataframe(audit, hide_index=True)
+        st.download_button(
+            "Download audit CSV", audit.to_csv(index=False), file_name="technical_audit.csv"
+        )

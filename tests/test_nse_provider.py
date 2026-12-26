@@ -20,8 +20,11 @@ def test_nse_symbol_strips_ns_suffix():
     assert _nse_symbol("RELIANCE.NS") == "RELIANCE"
 
 
-def test_nse_symbol_strips_bo_suffix():
-    assert _nse_symbol("TCS.BO") == "TCS"
+def test_nse_symbol_rejects_bo_suffix():
+    import pytest
+
+    with pytest.raises(ValueError):
+        _nse_symbol("TCS.BO")
 
 
 def test_nse_symbol_already_bare():

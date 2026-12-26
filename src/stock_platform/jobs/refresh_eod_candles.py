@@ -2,24 +2,23 @@
 
 For each symbol in a universe, this job:
 
-1. Finds the latest persisted ``trade_date`` (per-symbol, source-agnostic).
-2. Decides a ``(start, end)`` window — initial 5-year backfill, otherwise
-   incremental with a small overlap so recent bars get refreshed in case the
-   provider corrects them.
-3. Fetches OHLCV through ``MarketDataProvider`` (Kite first, yfinance fallback).
+1. Use the reviewed calendar for private providers. Re-read the whole pilot
+   window to detect gaps and revisions, including changes after a split.
+2. Legacy providers use the incremental overlap.
+3. Fetch and validate OHLCV without automatic private-source substitution.
 4. Validates the frame.
 5. Upserts ``price_daily``.
-6. Reads the full persisted history for that symbol, recomputes indicators,
-   and upserts new/overlapping rows into ``technical_snapshots``.
+6. Verifies saved bars against the confirmed session grid before computing
+   indicators or saving a technical-only legacy audit score.
 7. Records start/finish in ``daily_refresh_runs`` for audit.
 
 The job never raises on a single bad symbol — failures are isolated, logged,
 and reported in the summary. Trading and portfolio paths are not touched.
 
 CLI:
-    python -m stock_platform.jobs.refresh_eod_candles --universe nifty_50
-    python -m stock_platform.jobs.refresh_eod_candles --universe nifty_50 --dry-run
-    python -m stock_platform.jobs.refresh_eod_candles --universe nifty_50 --max-symbols 5
+    python -m stock_platform.jobs.refresh_eod_candles --universe pilot_five
+    python -m stock_platform.jobs.refresh_eod_candles --universe pilot_five --dry-run
+    python -m stock_platform.jobs.refresh_eod_candles --universe pilot_five --max-symbols 5
 """
 
 from __future__ import annotations
@@ -28,24 +27,28 @@ import argparse
 import contextlib
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 
 import pandas as pd
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
-from stock_platform.analytics.adjustments import apply_split_adjustment
-from stock_platform.analytics.fundamentals.summary import build_fundamentals_summary
 from stock_platform.analytics.scanner.universe_scanner import load_universe
+from stock_platform.analytics.session_bars import (
+    load_grid,
+    resolve_bars,
+    score_evidence,
+    score_source,
+)
 from stock_platform.analytics.signals import scan_technical_signals
 from stock_platform.analytics.technicals import add_technical_indicators
+from stock_platform.config import private_source
 from stock_platform.data.providers.corporate_actions import get_splits as default_splits_fetcher
-from stock_platform.data.providers.db_fundamentals import DbFundamentalsProvider
 from stock_platform.data.providers.market_data_provider import MarketDataProvider
+from stock_platform.data.providers.private_eod import PILOT, EodError
 from stock_platform.data.repositories import (
     complete_refresh_run,
-    fetch_corporate_actions,
     fetch_price_daily,
     latest_trade_date,
     start_refresh_run,
@@ -56,6 +59,7 @@ from stock_platform.data.repositories import (
 )
 from stock_platform.data.validators import validate_ohlcv
 from stock_platform.db import create_all_tables, get_engine, get_session
+from stock_platform.jobs import controlled_eod as control
 from stock_platform.scoring import score_stock
 from stock_platform.utils.logging import get_logger
 
@@ -108,6 +112,7 @@ class RefreshSummary:
     duration_seconds: float
     dry_run: bool
     outcomes: list[SymbolRefreshOutcome] = field(default_factory=list)
+    review_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +134,7 @@ def refresh_eod_candles(
     engine: Engine | None = None,
     progress_callback: Callable[[int, int, str, SymbolRefreshOutcome], None] | None = None,
     dry_run: bool = False,
+    review_id: str | None = None,
     note: str | None = None,
     splits_fetcher: Callable[[str], pd.DataFrame] | None = _USE_DEFAULT_SPLITS_FETCHER,  # type: ignore[assignment]
 ) -> RefreshSummary:
@@ -137,7 +143,7 @@ def refresh_eod_candles(
     Args:
         universe: name from ``config/universes.yaml`` or an explicit symbol list.
         market_data_provider: injected for testing; defaults to a fresh
-            ``MarketDataProvider`` configured via env (Kite-first, yfinance fallback).
+            ``MarketDataProvider`` configured via EOD_PROVIDER.
         end_date: window end; defaults to today.
         initial_history_days: backfill window for symbols with no persisted history.
         incremental_overlap_days: how many trailing days to re-fetch on top of the
@@ -146,33 +152,53 @@ def refresh_eod_candles(
         max_symbols: cap symbols processed per run; useful for smoke tests.
         engine: SQLAlchemy engine override; defaults to settings-derived engine.
         progress_callback: ``fn(done, total, symbol, outcome)`` for UI / CLI bars.
-        dry_run: when ``True`` the provider is still called and indicators still
+        dry_run: when ``True`` the provider is still called for an estimate. Indicators are not
             computed, but no writes hit the database. Useful for "what would this
             run touch?" diagnostics.
         note: free-text annotation persisted in ``daily_refresh_runs.note``.
         splits_fetcher: callable ``symbol -> DataFrame[ex_date, ratio]`` used to
-            sync stock splits before computing indicators. Defaults to the
-            yfinance corporate-actions provider; pass ``None`` to skip the sync
-            entirely (useful for tests and offline runs).
+            sync stock splits before computing indicators. Private refreshes use only reviewed
+            action evidence. Legacy adapters can use yfinance.
 
     Returns:
         A ``RefreshSummary`` with per-symbol outcomes; never raises on a single
         bad symbol.
     """
-    if splits_fetcher is _USE_DEFAULT_SPLITS_FETCHER:
-        splits_fetcher = default_splits_fetcher
     started_perf = time.perf_counter()
     universe_name = universe if isinstance(universe, str) else "custom"
-    symbols = load_universe(universe) if isinstance(universe, str) else [str(s) for s in universe]
+    symbols = (
+        list(PILOT)
+        if universe_name == "pilot_five"
+        else (load_universe(universe) if isinstance(universe, str) else [str(s) for s in universe])
+    )
     if max_symbols is not None and max_symbols > 0:
         symbols = symbols[: int(max_symbols)]
 
     active_engine = engine or get_engine()
-    create_all_tables(active_engine)
     provider = market_data_provider or MarketDataProvider()
+    grid = load_grid()
     end = end_date or date.today()
-
-    fundamentals_by_symbol = _load_fundamentals_for_universe(symbols, active_engine)
+    if private_source(provider.provider_name):
+        summary = _private_batch(
+            active_engine,
+            provider,
+            grid,
+            symbols,
+            end_date or (grid.final if grid else end),
+            dry_run,
+            review_id,
+            note,
+        )
+        if progress_callback:
+            for i, row in enumerate(summary.outcomes, 1):
+                progress_callback(i, len(symbols), row.symbol, row)
+        return summary
+    if review_id:
+        raise ValueError("Review ID applies only to a private pilot")
+    if not dry_run:
+        create_all_tables(active_engine)
+    if splits_fetcher is _USE_DEFAULT_SPLITS_FETCHER:
+        splits_fetcher = None if getattr(provider, "strict_kite", False) else default_splits_fetcher
 
     log.info(
         "refresh_eod_candles started universe={} symbols={} dry_run={}",
@@ -210,7 +236,7 @@ def refresh_eod_candles(
             incremental_overlap_days=incremental_overlap_days,
             dry_run=dry_run,
             splits_fetcher=splits_fetcher,
-            fundamentals_row=fundamentals_by_symbol.get(symbol.strip().upper()),
+            grid=grid,
         )
         outcomes.append(outcome)
         if outcome.error is not None:
@@ -231,9 +257,17 @@ def refresh_eod_candles(
     status = "completed"
     if failed and successful == 0:
         status = "failed"
-    elif failed:
-        status = "completed_with_errors"
+    elif failed or skipped:
+        status = "completed_with_errors" if failed else "incomplete"
 
+    sources = {
+        row.source
+        for row in outcomes
+        if (row.source in ("kite", "yfinance") or private_source(row.source)) and row.fetched_rows
+    }
+    delivered = next(iter(sources)) if len(sources) == 1 else "mixed" if sources else "unavailable"
+    if status == "completed" and any(row.provider_fallback_reason for row in outcomes):
+        status = "completed_with_fallback"
     if run_id is not None:
         with get_session(active_engine) as session:
             complete_refresh_run(
@@ -244,6 +278,7 @@ def refresh_eod_candles(
                 price_rows_upserted=total_price,
                 technical_rows_upserted=total_tech,
                 status=status,
+                source=delivered,
                 duration_seconds=round(duration, 3),
             )
 
@@ -281,6 +316,172 @@ def refresh_eod_candles(
 # ---------------------------------------------------------------------------
 
 
+def _private_batch(engine, provider, grid, symbols, day, dry_run, review_id, note):
+    """Preview and apply exactly the same five-name batch. No per-symbol commits."""
+    started = time.perf_counter()
+    source = provider.provider_name
+
+    def outcome(name):
+        return SymbolRefreshOutcome(
+            symbol=name,
+            source=source,
+            provider_fallback_reason="",
+            start_date=grid.sessions[0] if grid else None,
+            end_date=day,
+            fetched_rows=0,
+            price_rows_inserted=0,
+            price_rows_updated=0,
+            technical_rows_inserted=0,
+            technical_rows_updated=0,
+            splits_upserted=0,
+            composite_score_saved=False,
+            composite_score=None,
+            duration_seconds=0,
+        )
+
+    rows = []
+    run_id = None
+    receipt = None
+    try:
+        if len(symbols) != len(PILOT) or set(symbols) != set(PILOT):
+            raise EodError("FULL_PILOT_REQUIRED")
+        control.check_window(grid, day)
+        if not dry_run and not review_id:
+            raise EodError("PREVIEW_REQUIRED")
+        frames, file_digest = control.collect(provider, grid)
+        with get_session(engine) as session:
+            if engine.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+            elif not dry_run:
+                raise EodError("PRIVATE_IMPORT_REQUIRES_SQLITE")
+            plans, receipt = control.prepare(session, source, grid, frames, file_digest)
+            if not dry_run and receipt != review_id:
+                raise EodError("PREVIEW_CHANGED")
+            if not dry_run and any(len(p.additions) for p in plans):
+                run_id = start_refresh_run(
+                    session,
+                    universe_name="pilot_five",
+                    requested_symbols=len(plans),
+                    source=source,
+                    note=f"Reviewed {day} {receipt} | {(note or '')[:150]}",
+                )
+            for p in plans:
+                row = replace(outcome(p.symbol), fetched_rows=len(p.bars))
+                if dry_run or p.additions.empty:
+                    rows.append(
+                        replace(
+                            row,
+                            skipped_reason=f"preview: {len(p.additions)} new" if dry_run else None,
+                        )
+                    )
+                    continue
+                prices = upsert_price_daily(session, p.symbol, p.additions, source=source)
+                if prices.inserted != len(p.additions) or prices.updated or prices.skipped:
+                    raise EodError("PRICE_WRITE_MISMATCH")
+                session.flush()
+                actual = resolve_bars(
+                    fetch_price_daily(session, p.symbol, start=grid.sessions[0], end=day),
+                    p.symbol,
+                    grid,
+                    start=grid.sessions[0],
+                )
+                if actual.reason or score_evidence(actual.bars) != p.evidence:
+                    raise EodError("STORED_HISTORY_MISMATCH")
+                enriched = add_technical_indicators(actual.bars)
+                tech = upsert_technical_snapshots(
+                    session,
+                    p.symbol,
+                    enriched,
+                    source=source,
+                    only_after=p.additions.index[0].date(),
+                )
+                value, saved = _persist_latest_composite_score(
+                    session=session, symbol=p.symbol, enriched=enriched, source=source
+                )
+                rows.append(
+                    replace(
+                        row,
+                        price_rows_inserted=prices.inserted,
+                        technical_rows_inserted=tech.inserted,
+                        technical_rows_updated=tech.updated,
+                        composite_score_saved=saved,
+                        composite_score=value,
+                    )
+                )
+            if load_grid() != grid or control.csv_digest(source) != file_digest:
+                raise EodError("REVIEW_INPUT_CHANGED")
+            if run_id is not None:
+                complete_refresh_run(
+                    session,
+                    run_id,
+                    successful_symbols=len(rows),
+                    failed_symbols=0,
+                    price_rows_upserted=sum(r.price_rows_inserted for r in rows),
+                    technical_rows_upserted=sum(
+                        r.technical_rows_inserted + r.technical_rows_updated for r in rows
+                    ),
+                    duration_seconds=time.perf_counter() - started,
+                    status="completed",
+                )
+    except Exception as exc:
+        error = str(exc) if isinstance(exc, EodError) else "BATCH_VALIDATION_OR_WRITE_FAILED"
+        rows = [replace(outcome(s), error=error) for s in symbols or ["pilot_five"]]
+        run_id = receipt = None
+    failed = sum(r.error is not None for r in rows)
+    skipped = sum(r.skipped_reason is not None for r in rows)
+    return RefreshSummary(
+        run_id=run_id,
+        universe_name="pilot_five",
+        requested_symbols=len(rows),
+        successful_symbols=len(rows) - failed - skipped,
+        failed_symbols=failed,
+        skipped_symbols=skipped,
+        price_rows_upserted=sum(r.price_rows_inserted for r in rows),
+        technical_rows_upserted=sum(
+            r.technical_rows_inserted + r.technical_rows_updated for r in rows
+        ),
+        composite_scores_saved=sum(r.composite_score_saved for r in rows),
+        duration_seconds=time.perf_counter() - started,
+        dry_run=dry_run,
+        outcomes=rows,
+        review_id=receipt if dry_run else None,
+    )
+
+
+def _without_reviewed_repeats(session, symbol, frame, grid):
+    """A later Yahoo overlap must not duplicate a matching reviewed session.
+
+    A disagreement stays visible to the conflict check. Never replace the
+    reviewed row or clear an existing conflict just because a job was rerun.
+    """
+    if grid is None or frame.empty:
+        return frame
+    prior = fetch_price_daily(
+        session,
+        symbol,
+        source="reviewed:yfinance",
+        start=frame.index.min().date(),
+        end=frame.index.max().date(),
+    )
+    if prior.empty:
+        return frame
+    incoming = frame.assign(source="yfinance")
+    fields = ["open", "high", "low", "close", "volume"]
+    same = []
+    for day in prior.index.intersection(incoming.index.normalize()):
+        current = incoming.loc[incoming.index.normalize() == day]
+        pair = [
+            resolve_bars(part, symbol, grid, start=day.date(), end=day.date())
+            for part in (prior.loc[[day]], current)
+        ]
+        if (
+            all(not result.reason for result in pair)
+            and (pair[0].bars[fields].to_numpy() == pair[1].bars[fields].to_numpy()).all()
+        ):
+            same.append(day)
+    return frame.loc[~frame.index.normalize().isin(same)]
+
+
 def _refresh_one(
     *,
     symbol: str,
@@ -291,19 +492,21 @@ def _refresh_one(
     incremental_overlap_days: int,
     dry_run: bool,
     splits_fetcher: Callable[[str], pd.DataFrame] | None,
-    fundamentals_row: dict | None = None,
+    grid,
 ) -> SymbolRefreshOutcome:
     started = time.perf_counter()
     cleaned = symbol.strip().upper()
 
     try:
-        with Session(engine) as session:
-            latest = latest_trade_date(session, cleaned)
-
-        if latest is None:
-            start = end_date - timedelta(days=max(1, initial_history_days))
-        else:
-            start = latest - timedelta(days=max(0, incremental_overlap_days))
+        latest = None
+        if not dry_run:
+            with Session(engine) as session:
+                latest = latest_trade_date(session, cleaned)
+        start = (
+            end_date - timedelta(days=max(1, initial_history_days))
+            if latest is None
+            else latest - timedelta(days=max(0, incremental_overlap_days))
+        )
 
         if start > end_date:
             return SymbolRefreshOutcome(
@@ -347,8 +550,21 @@ def _refresh_one(
                 error="provider returned no rows",
             )
 
+        if (
+            cleaned.endswith(".BO")
+            or source not in ("kite", "yfinance")
+            or any(
+                col in frame and not frame[col].eq(expected).fillna(False).all()
+                for col, expected in (
+                    ("source", source),
+                    ("symbol", cleaned),
+                    ("exchange", "NSE"),
+                    ("series", "EQ"),
+                )
+            )
+        ):
+            raise ValueError("Unverified identity")
         validate_ohlcv(frame, symbol=cleaned, raise_on_error=True)
-
         if dry_run:
             return SymbolRefreshOutcome(
                 symbol=cleaned,
@@ -357,9 +573,9 @@ def _refresh_one(
                 start_date=start,
                 end_date=end_date,
                 fetched_rows=len(frame),
-                price_rows_inserted=len(frame),
+                price_rows_inserted=0,
                 price_rows_updated=0,
-                technical_rows_inserted=len(frame),
+                technical_rows_inserted=0,
                 technical_rows_updated=0,
                 splits_upserted=0,
                 composite_score_saved=False,
@@ -372,26 +588,41 @@ def _refresh_one(
         composite_score_saved = False
         composite_score_value: float | None = None
         with get_session(engine) as session:
-            price_summary = upsert_price_daily(session, cleaned, frame, source=source)
+            # Keep provisional rows available for inspection, outside analytical reads
+            # and the incremental cursor. Advancing the grid cannot promote them.
+            dates = pd.DatetimeIndex(frame.index)
+            if dates.tz is not None:
+                dates = dates.tz_convert("Asia/Kolkata").tz_localize(None)
+            frame = frame.set_axis(dates)
+            confirmed = pd.Index(dates.date).isin(grid.sessions) if grid else [False] * len(frame)
+            confirmed = pd.Series(confirmed, index=dates)
+            eligible = frame.loc[confirmed]
+            if source == "yfinance":
+                eligible = _without_reviewed_repeats(session, cleaned, eligible, grid)
+            price_summary = upsert_price_daily(session, cleaned, eligible, source=source)
+            pending = upsert_price_daily(
+                session, cleaned, frame.loc[~confirmed], source=f"unconfirmed:{source}"
+            )
             splits_upserted = _sync_splits(session, cleaned, splits_fetcher)
+            session.flush()
             full_history = fetch_price_daily(session, cleaned)
-            splits_persisted = fetch_corporate_actions(session, cleaned, action_type="split")
-            adjusted_history = apply_split_adjustment(full_history, splits_persisted)
-            enriched = add_technical_indicators(adjusted_history)
-            tech_summary = upsert_technical_snapshots(
-                session,
-                cleaned,
-                enriched,
-                source=source,
-                only_after=start,
-            )
-            composite_score_value, composite_score_saved = _persist_latest_composite_score(
-                session=session,
-                symbol=cleaned,
-                enriched=enriched,
-                source=source,
-                fundamentals_row=fundamentals_row,
-            )
+            selection = resolve_bars(full_history, cleaned, grid)
+            excluded = selection.reason
+            if price_summary.skipped:
+                excluded = "Invalid price or unknown volume"
+            elif not excluded and (
+                selection.bars.source.iloc[-1] != source or grid.final not in frame.index.date
+            ):
+                excluded = "Response does not confirm selected final bar"
+            if not excluded:
+                enriched = add_technical_indicators(selection.bars)
+                derived_source = score_source(enriched)
+                tech_summary = upsert_technical_snapshots(
+                    session, cleaned, enriched, source=derived_source, only_after=start
+                )
+                composite_score_value, composite_score_saved = _persist_latest_composite_score(
+                    session=session, symbol=cleaned, enriched=enriched, source=derived_source
+                )
 
         return SymbolRefreshOutcome(
             symbol=cleaned,
@@ -400,10 +631,11 @@ def _refresh_one(
             start_date=start,
             end_date=end_date,
             fetched_rows=len(frame),
-            price_rows_inserted=price_summary.inserted,
-            price_rows_updated=price_summary.updated,
-            technical_rows_inserted=tech_summary.inserted,
-            technical_rows_updated=tech_summary.updated,
+            price_rows_inserted=price_summary.inserted + pending.inserted,
+            price_rows_updated=price_summary.updated + pending.updated,
+            technical_rows_inserted=0 if excluded else tech_summary.inserted,
+            skipped_reason=excluded or None,
+            technical_rows_updated=0 if excluded else tech_summary.updated,
             splits_upserted=splits_upserted,
             composite_score_saved=composite_score_saved,
             composite_score=composite_score_value,
@@ -412,7 +644,7 @@ def _refresh_one(
 
     except Exception as exc:
         fallback_reason = _provider_fallback_reason(provider)
-        log.warning("refresh_eod_candles failed for {}: {}", cleaned, exc)
+        log.warning("refresh_eod_candles failed for {}: {}", cleaned, "PROVIDER_OR_STORAGE_ERROR")
         return SymbolRefreshOutcome(
             symbol=cleaned,
             source=None,
@@ -428,7 +660,7 @@ def _refresh_one(
             composite_score_saved=False,
             composite_score=None,
             duration_seconds=round(time.perf_counter() - started, 3),
-            error=str(exc),
+            error=str(exc) if isinstance(exc, EodError) else "REFRESH_FAILED",
         )
 
 
@@ -440,8 +672,8 @@ def _provider_fallback_reason(
     if frame is not None:
         frame_reason = str(frame.attrs.get("fallback_reason") or "").strip()
         if frame_reason:
-            return frame_reason
-    return str(getattr(provider, "last_warning", "") or "").strip()
+            return "PROVIDER_FALLBACK"
+    return "PROVIDER_FALLBACK" if getattr(provider, "last_warning", "") else ""
 
 
 def _persist_latest_composite_score(
@@ -450,7 +682,6 @@ def _persist_latest_composite_score(
     symbol: str,
     enriched: pd.DataFrame,
     source: str,
-    fundamentals_row: dict | None = None,
 ) -> tuple[float | None, bool]:
     """Compute and persist the composite score for the latest indicator bar.
 
@@ -469,7 +700,7 @@ def _persist_latest_composite_score(
 
         composite = score_stock(
             symbol=symbol,
-            fundamentals=fundamentals_row,
+            fundamentals=None,  # No approval evidence in the current schema.
             technicals=latest_row,
             signals=signals,
             delivery=None,
@@ -482,45 +713,11 @@ def _persist_latest_composite_score(
             composite=composite,
             signals=signals,
             source=source,
+            evidence=score_evidence(enriched),
         )
         return float(composite.score), True
-    except Exception as exc:
-        log.warning("composite score persist failed for {}: {}", symbol, exc)
-        return None, False
-
-
-def _load_fundamentals_for_universe(
-    symbols: list[str],
-    engine: Engine,
-) -> dict[str, dict]:
-    """Build a {symbol → summary-row dict} map for composite scoring.
-
-    Reads from the persisted fundamentals tables (no live yfinance fallback —
-    we don't want the EOD job to spend hours hitting the network for thousands
-    of symbols; a separate ``refresh_fundamentals`` job populates the cache).
-    Sector-rank columns are computed across the universe so per-symbol scores
-    can use peer-relative percentile ranks where available.
-
-    On any failure or empty result the function returns an empty dict — the
-    EOD job continues to score on technicals + signals alone.
-    """
-    if not symbols:
-        return {}
-    try:
-        provider = DbFundamentalsProvider(fallback=None, engine=engine)
-        summary = build_fundamentals_summary(provider, symbols)
-    except Exception as exc:
-        log.warning("fundamentals lookup failed; scoring will skip fundamentals: {}", exc)
-        return {}
-    if summary is None or summary.empty or "symbol" not in summary.columns:
-        return {}
-    out: dict[str, dict] = {}
-    for record in summary.to_dict(orient="records"):
-        sym = str(record.get("symbol") or "").strip().upper()
-        if not sym or record.get("status") == "no_data":
-            continue
-        out[sym] = record
-    return out
+    except Exception:
+        raise RuntimeError("SCORE_WRITE_FAILED") from None
 
 
 def _sync_splits(
@@ -537,8 +734,8 @@ def _sync_splits(
         return 0
     try:
         frame = splits_fetcher(symbol)
-    except Exception as exc:
-        log.warning("splits fetch failed for {}: {}", symbol, exc)
+    except Exception:
+        log.warning("splits fetch failed for {}: {}", symbol, "PROVIDER_OR_STORAGE_ERROR")
         return 0
     if frame is None or frame.empty:
         return 0
@@ -593,7 +790,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--universe",
         required=True,
-        help="Universe name from config/universes.yaml (e.g. nifty_50).",
+        help="Use pilot_five for private daily history, or a configured universe.",
     )
     parser.add_argument(
         "--max-symbols",
@@ -624,6 +821,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Free-text note saved to daily_refresh_runs.note.",
     )
+    parser.add_argument("--review-id", help="ID from the complete private dry run")
     args = parser.parse_args(argv)
 
     summary = refresh_eod_candles(
@@ -632,13 +830,18 @@ def main(argv: list[str] | None = None) -> int:
         incremental_overlap_days=args.incremental_overlap_days,
         max_symbols=args.max_symbols,
         dry_run=args.dry_run,
+        review_id=args.review_id,
         note=args.note,
         progress_callback=_print_progress,
     )
 
     print()
+    if summary.review_id:
+        print("Review ID", summary.review_id)
     print(f"Universe: {summary.universe_name}")
-    print(f"Run id  : {summary.run_id if summary.run_id is not None else '(dry-run)'}")
+    if summary.outcomes:
+        print(f"Requested through: {summary.outcomes[0].end_date}")
+    print(f"Run id  : {summary.run_id if summary.run_id is not None else '(no writes)'}")
     print(f"Symbols : {summary.requested_symbols} requested")
     print(f"          {summary.successful_symbols} ok")
     print(f"          {summary.skipped_symbols} skipped")
@@ -650,7 +853,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"Duration: {summary.duration_seconds:.2f} s")
 
-    return 0 if summary.failed_symbols == 0 else 2
+    return 2 if summary.failed_symbols or (summary.skipped_symbols and not summary.dry_run) else 0
 
 
 if __name__ == "__main__":

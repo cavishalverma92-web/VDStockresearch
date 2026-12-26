@@ -44,6 +44,8 @@ def calculate_basic_ratios(snapshot: FundamentalSnapshot) -> dict[str, float | N
         "return_on_assets": safe_divide(snapshot.net_income, snapshot.total_assets),
         "return_on_equity": safe_divide(snapshot.net_income, book_equity),
         "return_on_capital_employed": safe_divide(snapshot.ebit, _capital_employed(snapshot)),
+        "liabilities_to_equity": safe_divide(snapshot.total_liabilities, book_equity),
+        # Compatibility key for the fixed legacy weights.
         "debt_to_equity": safe_divide(snapshot.total_liabilities, book_equity),
         "net_debt_to_ebitda": safe_divide(snapshot.net_debt, snapshot.ebitda),
         "current_ratio": safe_divide(snapshot.current_assets, snapshot.current_liabilities),
@@ -135,6 +137,14 @@ def calculate_quarterly_growth(
 
     latest = snapshots[-1]
     prev_q = snapshots[-2] if len(snapshots) >= 2 else None
+    if (
+        prev_q
+        and (latest.fiscal_year - prev_q.fiscal_year) * 4
+        + latest.fiscal_quarter
+        - prev_q.fiscal_quarter
+        != 1
+    ):
+        prev_q = None
     prev_y = _find_year_ago(snapshots, latest)
 
     for metric in ("revenue", "net_income", "ebitda", "eps"):

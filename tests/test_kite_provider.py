@@ -93,14 +93,14 @@ def test_configured_when_api_key_and_secret_exist() -> None:
 
 
 def test_login_url_generation_works_when_api_key_exists(monkeypatch) -> None:
-    monkeypatch.setattr(kite_provider, "KiteConnect", _FakeKiteConnect)
+    monkeypatch.setattr(kite_provider, "_new_client", _FakeKiteConnect)
     provider = KiteProvider(api_key="test_key", api_secret="")
 
     assert provider.get_login_url() == "https://kite.zerodha.com/connect/login?v=3&api_key=test_key"
 
 
 def test_connection_test_handles_missing_access_token_gracefully(monkeypatch) -> None:
-    monkeypatch.setattr(kite_provider, "KiteConnect", _FakeKiteConnect)
+    monkeypatch.setattr(kite_provider, "_new_client", _FakeKiteConnect)
     provider = KiteProvider(api_key="test_key", api_secret="test_secret")
 
     result = provider.connection_test()
@@ -113,7 +113,7 @@ def test_connection_test_handles_missing_access_token_gracefully(monkeypatch) ->
 
 
 def test_connection_test_returns_only_safe_status(monkeypatch) -> None:
-    monkeypatch.setattr(kite_provider, "KiteConnect", _FakeKiteConnect)
+    monkeypatch.setattr(kite_provider, "_new_client", _FakeKiteConnect)
     provider = KiteProvider(
         api_key="test_key",
         api_secret="test_secret",
@@ -130,7 +130,7 @@ def test_connection_test_returns_only_safe_status(monkeypatch) -> None:
 
 
 def test_connection_test_explains_bad_token_without_exposing_it(monkeypatch) -> None:
-    monkeypatch.setattr(kite_provider, "KiteConnect", _FakeKiteConnectWithBadToken)
+    monkeypatch.setattr(kite_provider, "_new_client", _FakeKiteConnectWithBadToken)
     provider = KiteProvider(
         api_key="test_key",
         api_secret="test_secret",
@@ -145,7 +145,7 @@ def test_connection_test_explains_bad_token_without_exposing_it(monkeypatch) -> 
 
 
 def test_ltp_bad_token_raises_beginner_friendly_error(monkeypatch) -> None:
-    monkeypatch.setattr(kite_provider, "KiteConnect", _FakeKiteConnectWithBadToken)
+    monkeypatch.setattr(kite_provider, "_new_client", _FakeKiteConnectWithBadToken)
     provider = KiteProvider(
         api_key="test_key",
         api_secret="test_secret",
@@ -157,7 +157,7 @@ def test_ltp_bad_token_raises_beginner_friendly_error(monkeypatch) -> None:
 
 
 def test_historical_candles_normalize_expected_columns(monkeypatch) -> None:
-    monkeypatch.setattr(kite_provider, "KiteConnect", _FakeKiteConnect)
+    monkeypatch.setattr(kite_provider, "_new_client", _FakeKiteConnect)
     provider = KiteProvider(
         api_key="test_key",
         api_secret="test_secret",

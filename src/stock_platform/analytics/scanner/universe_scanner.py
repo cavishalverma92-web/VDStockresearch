@@ -24,11 +24,14 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
+from sqlalchemy import Engine
 
+from stock_platform.analytics.session_bars import bar_signature, load_grid
 from stock_platform.analytics.signals import SignalResult, scan_technical_signals
 from stock_platform.analytics.technicals import add_technical_indicators
 from stock_platform.config import ROOT_DIR, get_universes_config
 from stock_platform.data.providers.market_data_provider import MarketDataProvider
+from stock_platform.data.repositories.price_daily import resolve_direct_bars
 from stock_platform.data.validators import validate_ohlcv
 from stock_platform.scoring import CompositeScore, score_stock
 from stock_platform.utils.logging import get_logger
@@ -58,6 +61,12 @@ class ScanResult:
     ma_stack: str | None
     data_quality_warnings: list[str]
     error: str | None = None
+    session_date: date | None = None
+    price_source: str | None = None
+    prior_session: date | None = None
+    confirmed_rows: int = 0
+    # Full, excluding last and excluding first, for expanding and rolling windows.
+    history_signatures: tuple[str, str, str] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +115,7 @@ def scan_universe(
     lookback_days: int = 365,
     max_workers: int = 1,
     end_date: date | None = None,
+    engine: Engine | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> list[ScanResult]:
     """Scan an entire universe and return ranked ``ScanResult`` rows.
@@ -119,6 +129,7 @@ def scan_universe(
         max_workers: parallel provider threads. Defaults to 1 for reliability.
             Keep <= 8 for experiments.
         end_date: defaults to today; useful for deterministic tests.
+        engine: local database for action and delisting checks.
         progress_callback: optional ``fn(done, total, current_symbol)`` for
             UI progress bars.
 
@@ -140,13 +151,15 @@ def scan_universe(
 
     log.info("Universe scan: {} symbols, {}-day lookback", total, lookback_days)
 
+    grid = load_grid()
+
     def _scan_one(sym: str) -> ScanResult:
         try:
             provider = MarketDataProvider()
-            return _scan_single_symbol(sym, provider, start, end)
-        except Exception as exc:
-            log.warning("Universe scan failed for {}: {}", sym, exc)
-            return _empty_result(sym, error=str(exc))
+            return _scan_single_symbol(sym, provider, start, end, grid=grid, engine=engine)
+        except Exception:
+            log.warning("Universe scan failed for {}: {}", sym, "SCAN_FAILED")
+            return _empty_result(sym, error="SCAN_FAILED")
 
     if max_workers == 1:
         for sym in symbols:
@@ -204,6 +217,8 @@ def scan_results_to_frame(results: list[ScanResult]) -> pd.DataFrame:
         rows.append(
             {
                 "symbol": r.symbol,
+                "session_date": r.session_date,
+                "price_source": r.price_source,
                 "composite_score": r.composite_score,
                 "band": r.band,
                 "fundamentals": r.sub_scores.get("fundamentals"),
@@ -233,6 +248,8 @@ def _scan_single_symbol(
     provider: MarketDataProvider,
     start: date,
     end: date,
+    grid,
+    engine: Engine | None = None,
 ) -> ScanResult:
     df = provider.get_ohlcv(symbol, start=start, end=end)
     if df is None or df.empty or len(df) < 30:
@@ -242,11 +259,15 @@ def _scan_single_symbol(
     if not report.ok:
         return _empty_result(symbol, error=f"data quality failure: {'; '.join(report.errors)}")
 
+    selection = resolve_direct_bars(df, symbol, grid, engine=engine)
+    if selection.reason or len(selection.bars) < 30:
+        return _empty_result(symbol, error=selection.reason or "Insufficient confirmed history")
+    df = selection.bars
     enriched = add_technical_indicators(df)
     latest = enriched.iloc[-1]
 
     signals: list[SignalResult] = scan_technical_signals(enriched)
-    active = [s for s in signals if s.active]
+    active = [s for s in signals if s.bullish]
     active_names = [s.name for s in active]
 
     score: CompositeScore = score_stock(
@@ -270,6 +291,15 @@ def _scan_single_symbol(
         ma_stack=str(latest.get("ma_stack_status", "mixed")),
         data_quality_warnings=report.warnings,
         error=None,
+        session_date=grid.final,
+        prior_session=grid.sessions[-2],
+        confirmed_rows=len(df),
+        history_signatures=(
+            bar_signature(df),
+            bar_signature(df.iloc[:-1]),
+            bar_signature(df.iloc[1:]),
+        ),
+        price_source=str(df.source.iloc[-1]),
     )
 
 

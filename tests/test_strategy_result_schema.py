@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from stock_platform.analytics.scanner import (
     StrategyScanResult,
@@ -224,3 +225,20 @@ def test_scan_persisted_strategy_universe_finds_high_breakout_without_strict_vol
     strategies = {result.strategy for result in summary.results}
     assert "52W / 120D High Breakout" in strategies
     assert "Breakout With Relative Volume" not in strategies
+
+
+@pytest.fixture(autouse=True)
+def confirmed_sessions(monkeypatch):
+    from stock_platform.analytics.session_bars import SessionGrid
+
+    days = tuple(pd.bdate_range(end=date.today(), periods=500, freq="B").date)
+    symbols = ["TREND.NS", "THIN.NS", "BREAKOUT.NS", "HIGHBRK.NS"]
+    grid = SessionGrid(
+        days,
+        days[-1],
+        {s: {"kite": "raw", "yfinance": "raw"} for s in symbols},
+        {s: {} for s in symbols},
+        "kite",
+    )
+    monkeypatch.setattr("stock_platform.analytics.scanner.strategy_scanner.load_grid", lambda: grid)
+    return grid

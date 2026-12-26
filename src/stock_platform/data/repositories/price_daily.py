@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from math import isfinite
 
 import pandas as pd
-from sqlalchemy import select, update
+from sqlalchemy import inspect, select, update
 from sqlalchemy.orm import Session
 
-from stock_platform.db.models import PriceDaily, utc_now
+from stock_platform.db.models import CorporateAction, PriceDaily, StockUniverse, utc_now
 from stock_platform.utils.logging import get_logger
 
 log = get_logger(__name__)
@@ -37,8 +38,7 @@ def upsert_price_daily(
     """Insert or update OHLCV rows for one symbol from a single source.
 
     The incoming frame must be indexed by date (DatetimeIndex or date objects)
-    and have ``open/high/low/close`` columns; ``volume`` defaults to 0 when
-    absent. Rows with any missing OHLC value are skipped and logged.
+    and have ``open/high/low/close`` columns; unknown volume and invalid prices are skipped.
     """
     cleaned_symbol = str(symbol or "").strip().upper()
     if not cleaned_symbol:
@@ -52,7 +52,7 @@ def upsert_price_daily(
 
     incoming = _prepare_frame(frame)
     if incoming.empty:
-        return PriceUpsertSummary(0, 0, 0)
+        return PriceUpsertSummary(0, 0, len(frame))
 
     incoming_dates = list(incoming.index.unique())
     existing_dates = set(
@@ -67,15 +67,23 @@ def upsert_price_daily(
 
     inserted = 0
     updated = 0
-    skipped = 0
+    skipped = len(frame) - len(incoming)
     now = utc_now()
 
     for trade_date, row in incoming.iterrows():
         ohlc = _ohlc_values(row)
-        if ohlc is None:
+        volume = _safe_float(row.get("volume"))
+        if (
+            ohlc is None
+            or not isfinite(volume)
+            or volume <= 0
+            or not volume.is_integer()
+            or ohlc["high"] < max(ohlc["open"], ohlc["close"])
+            or ohlc["low"] > min(ohlc["open"], ohlc["close"])
+            or any(not isfinite(x) or x <= 0 for x in ohlc.values())
+        ):
             skipped += 1
             continue
-        volume = _safe_float(row.get("volume"), default=0.0)
 
         if trade_date in existing_dates:
             session.execute(
@@ -141,6 +149,8 @@ def latest_trade_date(
     )
     if source is not None:
         statement = statement.where(PriceDaily.source == source)
+    else:
+        statement = statement.where(~PriceDaily.source.startswith("unconfirmed:"))
 
     return session.scalar(statement)
 
@@ -170,6 +180,8 @@ def fetch_price_daily(
         statement = statement.where(PriceDaily.trade_date <= end)
     if source is not None:
         statement = statement.where(PriceDaily.source == source)
+    else:
+        statement = statement.where(~PriceDaily.source.startswith("unconfirmed:"))
     statement = statement.order_by(PriceDaily.trade_date.asc())
 
     rows = session.scalars(statement).all()
@@ -183,14 +195,61 @@ def fetch_price_daily(
             "low": [row.low for row in rows],
             "close": [row.close for row in rows],
             "volume": [row.volume for row in rows],
+            "fetched_at": [row.fetched_at for row in rows],
             "source": [row.source for row in rows],
             "symbol": [row.symbol for row in rows],
         },
         index=pd.to_datetime([row.trade_date for row in rows]),
     )
+    attach_action_evidence(session, cleaned, frame)
     frame.index.name = "date"
     frame["adj_close"] = frame["close"]
     return frame
+
+
+def attach_action_evidence(session: Session, symbol: str, frame: pd.DataFrame) -> None:
+    """Attach the same local action evidence to saved and direct observations."""
+    symbol = symbol.strip().upper()
+    actions = []
+    delistings = list(
+        session.scalars(
+            select(StockUniverse.delisting_date).where(
+                StockUniverse.symbol == symbol, StockUniverse.delisting_date.is_not(None)
+            )
+        )
+    )
+    for row in session.scalars(select(CorporateAction).where(CorporateAction.symbol == symbol)):
+        kind = row.action_type.strip().lower()
+        if kind in ("split", "bonus"):
+            actions.append((row.ex_date, row.value))
+        elif kind in ("delist", "delisting"):
+            delistings.append(row.ex_date)
+    frame.attrs["recorded_actions"] = actions
+    frame.attrs["delistings"] = delistings
+
+
+def resolve_direct_bars(frame, symbol, grid, *, engine=None):
+    """Check direct quotes against local evidence without running startup repairs."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from stock_platform.analytics.session_bars import Selection, resolve_bars
+    from stock_platform.db import get_engine
+
+    if grid is None:
+        return resolve_bars(frame, symbol, grid)
+    db = engine or get_engine()
+    frame = frame.copy()
+    try:
+        with Session(db) as session:
+            tables = inspect(session.connection()).get_table_names()
+            if tables:
+                attach_action_evidence(session, symbol, frame)
+    except SQLAlchemyError:
+        return Selection("Local action history unavailable")
+    finally:
+        if engine is None:
+            db.dispose()
+    return resolve_bars(frame, symbol, grid)
 
 
 def _prepare_frame(frame: pd.DataFrame) -> pd.DataFrame:
@@ -202,7 +261,7 @@ def _prepare_frame(frame: pd.DataFrame) -> pd.DataFrame:
     if working.empty:
         return working
     working.index = pd.DatetimeIndex(working.index).tz_localize(None).normalize()
-    working = working[~working.index.duplicated(keep="last")]
+    working = working[~working.index.duplicated(keep=False)]
     working.index = pd.Index([ts.date() for ts in working.index], name="trade_date")
     return working.sort_index()
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session
 
 from stock_platform.config import get_settings
@@ -24,7 +24,17 @@ def get_engine(database_url: str | None = None) -> Engine:
     url = database_url or get_settings().database_url
     ensure_parent_directory_for_sqlite(url)
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-    return create_engine(url, connect_args=connect_args)
+    engine = create_engine(url, connect_args=connect_args)
+    if engine.dialect.name == "sqlite":
+        event.listen(engine, "connect", _enable_foreign_keys)
+    return engine
+
+
+def _enable_foreign_keys(connection, _record):
+    """SQLite requires constraint enforcement on each new connection."""
+    connection.execute("PRAGMA foreign_keys=ON")
+    if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
+        raise RuntimeError("Could not enforce SQLite foreign keys")
 
 
 def create_all_tables(engine: Engine | None = None) -> None:

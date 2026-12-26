@@ -87,10 +87,10 @@ def test_daily_brief_summarizes_latest_scan_changes() -> None:
     assert brief.successful_symbols == 3
     assert brief.failed_symbols == 1
     assert brief.average_score == 69.3
-    assert list(brief.improved["symbol"]) == ["RELIANCE.NS"]
-    assert list(brief.weakened["symbol"]) == ["TCS.NS"]
-    assert "RELIANCE.NS" in brief.new_signals["symbol"].tolist()
-    assert "INFY.NS" in brief.new_opportunities["symbol"].tolist()
+    assert not brief.comparable
+    assert brief.improved.empty and brief.weakened.empty
+    assert brief.new_signals.empty and brief.new_opportunities.empty
+    assert "withheld" in daily_brief_headline(brief)
     assert "BAD.NS" in brief.data_quality_actions["symbol"].tolist()
 
 

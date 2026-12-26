@@ -93,7 +93,11 @@ def research_universe_options(extra: list[str] | None = None) -> list[str]:
 
 
 def active_signal_names(signals: list[Any]) -> list[str]:
-    return [signal.name for signal in signals if getattr(signal, "active", False)]
+    return [
+        signal.name
+        for signal in signals
+        if getattr(signal, "active", False) and getattr(signal, "strength", None) != "bearish"
+    ]
 
 
 def risk_per_share(signal: Any) -> float | None:
@@ -250,6 +254,38 @@ def render_verdict_card(
     )
 
 
+def desk_link(page: str, label: str, icon: str) -> None:
+    # Standalone page previews have no registered destinations.
+    if st.session_state.get("desk_navigation"):
+        st.page_link(f"pages/{page}.py", label=label, icon=f":material/{icon}:", width="stretch")
+
+
+def open_research(symbol: str) -> None:
+    st.session_state["research_symbol"] = symbol
+    st.switch_page("pages/10_stock_research.py")
+
+
+def research_search() -> None:
+    options = research_universe_options()
+    with st.form("find_stock", border=False):
+        field, submit = st.columns([3, 1], vertical_alignment="bottom")
+        raw = field.selectbox(
+            "Find a stock",
+            options,
+            index=None,
+            accept_new_options=True,
+            placeholder="Search or enter an NSE ticker, e.g. TCS",
+        )
+        if submit.form_submit_button(
+            "Open research", type="primary", icon=":material/search:", width="stretch"
+        ):
+            symbol, _ = normalize_user_symbol(raw or "")
+            if symbol:
+                open_research(symbol)
+            else:
+                st.warning("Choose a stock or type its ticker to open Stock Research.")
+
+
 def research_pick_button(frame: pd.DataFrame, *, key: str) -> None:
     if frame.empty or "symbol" not in frame.columns:
         st.dataframe(frame, width="stretch", hide_index=True)
@@ -261,15 +297,34 @@ def research_pick_button(frame: pd.DataFrame, *, key: str) -> None:
         on_select="rerun",
         selection_mode="single-row",
         key=key,
+        column_config={
+            "symbol": "Stock",
+            "session_date": "Session",
+            "as_of_date": "As of",
+            "score": "Audit score",
+            "previous_score": "Prior score",
+            "score_change": "Change",
+            "risk_callout": "What to check",
+            "source": "Source",
+            "signals": "Signals",
+            "latest_date": "Latest close",
+            "previous_date": "Prior close",
+            "price_source": "Price source",
+            "active_signals": "Active signals",
+            "active_signal_count": "Signal count",
+            "rsi_14": "RSI (14)",
+            "last_close": "Close (₹)",
+            "data_quality_warnings": "Data warnings",
+            "technicals": "Technical score",
+        },
     )
     rows = selection.get("selection", {}).get("rows", [])
-    if not rows:
-        st.caption("Click a row, then press Research to open that symbol.")
+    if not rows or not 0 <= rows[0] < len(frame):
+        st.caption("Select a row, then choose Research to open the stock brief.")
         return
     symbol = str(frame.iloc[rows[0]]["symbol"])
     if st.button(f"Research {symbol}", type="primary", key=f"{key}_research"):
-        st.session_state["research_symbol"] = symbol
-        st.switch_page("pages/10_stock_research.py")
+        open_research(symbol)
 
 
 def save_kite_access_token_locally(access_token: str) -> Path:

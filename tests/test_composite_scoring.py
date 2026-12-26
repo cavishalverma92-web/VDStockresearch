@@ -30,6 +30,8 @@ def test_score_stock_returns_explainable_score() -> None:
         symbol="test.ns",
         fundamentals={
             "status": "ok",
+            "approved": True,
+            "source": "annual_report",
             "piotroski_f_score": 8,
             "altman_z_score": 3.2,
             "roe_pct_sector_rank": 90,
@@ -84,6 +86,8 @@ def test_score_stock_uses_financial_sector_rules() -> None:
             "sector": "Financial Services",
             "industry": "Banks - Private Sector",
             "status": "ok",
+            "approved": True,
+            "source": "annual_report",
             "piotroski_f_score": 6,
             "roe_pct": 16,
             "roa_pct": 1.8,
@@ -110,6 +114,8 @@ def test_score_stock_uses_manual_banking_metrics_when_available() -> None:
             "sector": "Financial Services",
             "industry": "Banks - Private Sector",
             "status": "ok",
+            "approved": True,
+            "source": "annual_report",
             "piotroski_f_score": 6,
             "roe_pct": 16,
             "roa_pct": 1.8,
@@ -129,12 +135,16 @@ def test_score_stock_uses_manual_banking_metrics_when_available() -> None:
             "sector": "Financial Services",
             "industry": "Banks - Private Sector",
             "status": "ok",
+            "approved": True,
+            "source": "annual_report",
             "piotroski_f_score": 6,
             "roe_pct": 16,
             "roa_pct": 1.8,
             "revenue_growth_pct": 18,
         },
         banking_fundamentals={
+            "approved": True,
+            "status": "ok",
             "nim_pct": 4.0,
             "gnpa_pct": 1.2,
             "nnpa_pct": 0.3,
@@ -169,12 +179,16 @@ def test_score_stock_flags_weak_manual_banking_metrics() -> None:
             "sector": "Financial Services",
             "industry": "Banks - Private Sector",
             "status": "ok",
+            "approved": True,
+            "source": "annual_report",
             "piotroski_f_score": 6,
             "roe_pct": 16,
             "roa_pct": 1.8,
             "revenue_growth_pct": 18,
         },
         banking_fundamentals={
+            "approved": True,
+            "status": "ok",
             "nim_pct": 2.4,
             "gnpa_pct": 6.0,
             "nnpa_pct": 2.5,
@@ -313,3 +327,25 @@ def test_composite_scores_to_frame_has_expected_columns() -> None:
         "missing_data",
     ]
     assert frame.loc[0, "symbol"] == "TEST.NS"
+
+
+def test_unapproved_accounts_and_nbfc():
+    opts = dict(symbol="A", technicals=None, signals=[])
+    neutral = score_stock(**opts, fundamentals=None)
+    for source in ("test", "sample", "yfinance"):
+        assert (
+            score_stock(**opts, fundamentals=dict(source=source, status="ok", roe_pct=99)).score
+            == neutral.score
+        )
+    row = dict(
+        sector="Financial Services",
+        industry="NBFC",
+        approved=True,
+        status="ok",
+        source="report",
+        roe_pct=20,
+    )
+    bank = dict(approved=True, status="ok", source="report", casa_pct=48)
+    assert score_stock(**opts, fundamentals=row, banking_fundamentals=bank) == score_stock(
+        **opts, fundamentals=row
+    )

@@ -7,7 +7,7 @@ coverage and adjusted prices carefully before relying on for research.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 import yfinance as yf
@@ -35,7 +35,8 @@ class YahooFinanceProvider(PriceDataProvider):
         raw = yf.download(
             tickers=symbol,
             start=str(start),
-            end=str(end),
+            # Daily callers and Kite use an inclusive end. Yahoo excludes it.
+            end=str(end + timedelta(days=1) if interval == "1d" else end),
             interval=interval,
             auto_adjust=False,
             progress=False,

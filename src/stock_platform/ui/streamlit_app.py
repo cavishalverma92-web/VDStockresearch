@@ -23,14 +23,15 @@ if str(SRC_DIR) not in sys.path:
 from stock_platform.ui.components.layout import apply_page_config, apply_theme  # noqa: E402
 
 
-def main() -> None:
-    """Render the Streamlit navigation shell."""
+def register_navigation():
+    """Build the same sidebar for regular and bookmarked visits."""
     apply_page_config()
     apply_theme()
 
+    st.session_state["desk_navigation"] = True
     pages_dir = Path(__file__).resolve().parent / "pages"
     pages = {
-        "Research Desk": [
+        "Daily review": [
             st.Page(
                 str(pages_dir / "00_market_today.py"),
                 title="Market Today",
@@ -43,8 +44,20 @@ def main() -> None:
                 icon=":material/query_stats:",
             ),
             st.Page(
+                str(pages_dir / "15_financial_research.py"),
+                title="Financial Research",
+                icon=":material/account_balance:",
+            ),
+            st.Page(
+                str(pages_dir / "30_watchlist.py"),
+                title="Watchlist",
+                icon=":material/bookmark:",
+            ),
+        ],
+        "Analysis": [
+            st.Page(
                 str(pages_dir / "20_top_opportunities.py"),
-                title="Top Opportunities",
+                title="Technical Screen",
                 icon=":material/travel_explore:",
             ),
             st.Page(
@@ -53,17 +66,12 @@ def main() -> None:
                 icon=":material/filter_alt:",
             ),
             st.Page(
-                str(pages_dir / "30_watchlist.py"),
-                title="Watchlist",
-                icon=":material/bookmark:",
-            ),
-            st.Page(
                 str(pages_dir / "40_backtests.py"),
                 title="Backtests",
                 icon=":material/history:",
             ),
         ],
-        "Operations": [
+        "Data & settings": [
             st.Page(
                 str(pages_dir / "80_data_health.py"),
                 title="Data Health",
@@ -77,8 +85,11 @@ def main() -> None:
         ],
     }
 
-    navigation = st.navigation(pages, position="sidebar")
-    navigation.run()
+    return st.navigation(pages, position="sidebar")
+
+
+def main() -> None:
+    register_navigation().run()
 
 
 if __name__ == "__main__":

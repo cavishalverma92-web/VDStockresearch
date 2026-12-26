@@ -1,8 +1,7 @@
 # -----------------------------------------------------------------------------
 # Data source registry
 # -----------------------------------------------------------------------------
-# The provider abstraction layer (src/stock_platform/data/providers) reads this
-# file to decide which source to use for each data type.
+# Provider inventory. Settings.daily_source selects local EOD or the hosted demo.
 #
 # `status` values:
 #   active      — currently implemented and in use
@@ -14,19 +13,26 @@
 version: 1
 
 price_ohlcv:
-  primary: yfinance
+  primary: upstox
   fallback: null
   refresh: daily
-  cache_ttl_hours: 24
+  cache_ttl_hours: 0
   providers:
+    nse_mcp:
+      status: partial
+      free: true
+      notes: "Local on-demand comparison only. No ingestion, retention or ranking."
+    licensed_csv:
+      status: partial
+      notes: "Select csv:<supplier> and confirm private storage and analysis rights."
     yfinance:
       status: active
       free: true
-      notes: "MVP. Verify Indian symbol coverage + adjusted prices."
+      notes: "Legacy history and hosted demo only. No fallback for private EOD."
     kite:
-      status: planned
+      status: partial
       free: false
-      notes: "Zerodha Kite Connect — paid upgrade path."
+      notes: "Optional explicit EOD_PROVIDER=kite with a valid session."
     dhan:
       status: planned
       free: false
@@ -34,8 +40,8 @@ price_ohlcv:
       status: planned
       free: false
     upstox:
-      status: planned
-      free: false
+      status: partial
+      notes: "Private NSE EQ pilot. Requires an Upstox Analytics Token and reviewed basis."
 
 fundamentals:
   primary: local_csv

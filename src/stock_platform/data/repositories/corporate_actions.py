@@ -78,6 +78,19 @@ def upsert_corporate_actions(
             else None
         )
 
+        # A vendor often reports bonus issues in the split feed. A matching
+        # confirmed bonus must not create a second factor on the next refresh.
+        if action_type == "split":
+            bonus = session.scalar(
+                select(CorporateAction).where(
+                    CorporateAction.symbol == cleaned_symbol,
+                    CorporateAction.ex_date == ex_date,
+                    CorporateAction.action_type == "bonus",
+                )
+            )
+            if bonus is not None and bonus.value == value:
+                skipped += 1
+                continue
         existing_id = session.scalar(
             select(CorporateAction.id).where(
                 CorporateAction.symbol == cleaned_symbol,

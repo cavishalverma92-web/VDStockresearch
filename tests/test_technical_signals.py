@@ -51,6 +51,15 @@ def test_breakout_with_volume_can_be_active() -> None:
     assert "atr_14" in breakout.data_used
 
 
+def test_breakout_requires_the_full_configured_window():
+    for n, active in [(42, False), (120, False), (121, True), (253, True)]:
+        signals = scan_technical_signals(_breakout_frame().tail(n))
+        flag = next(s for s in signals if s.name == "Breakout With Volume")
+        assert flag.active is active
+        if active:
+            assert str(n - 1) in flag.detail
+
+
 def test_scanner_returns_named_results_for_short_history() -> None:
     idx = pd.date_range("2025-01-01", periods=5, freq="B")
     frame = pd.DataFrame(

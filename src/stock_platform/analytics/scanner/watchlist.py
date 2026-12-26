@@ -71,8 +71,8 @@ def add_symbols_to_watchlist(
 
             existing.source_universe = source_universe or existing.source_universe
             existing.source_run_id = source_run_id or existing.source_run_id
-            existing.reason = reason or existing.reason
-            existing.review_status = _normalize_review_status(review_status)
+            # Only the review editor may replace a saved thesis or decision.
+            existing.reason = existing.reason or reason
             existing.tags = _merge_tags(existing.tags, tags)
             existing.notes = _merge_notes(existing.notes, notes)
             existing.active = True
@@ -236,7 +236,11 @@ def update_watchlist_reviews(
             if row is None:
                 continue
 
-            row.review_status = _normalize_review_status(raw.get("review_status"))
+            if "reason" in raw:
+                row.reason = _safe_text(raw["reason"])
+            row.review_status = _normalize_review_status(
+                raw.get("review_status", row.review_status)
+            )
             row.tags = _safe_text(raw.get("tags"))[:240]
             row.notes = _safe_text(raw.get("notes"))
             row.active = bool(raw.get("active", True))

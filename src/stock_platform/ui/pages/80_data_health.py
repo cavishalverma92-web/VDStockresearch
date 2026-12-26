@@ -6,12 +6,16 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy import func, select
 
-from stock_platform.analytics.fundamentals import import_manual_fundamentals
+from stock_platform.analytics.fundamentals.importer import import_manual_fundamentals
 from stock_platform.analytics.scanner import list_available_universes, load_universe
+from stock_platform.analytics.session_bars import load_grid
+from stock_platform.config import get_settings, private_source
+from stock_platform.data.providers.private_eod import PILOT
 from stock_platform.db import get_session
 from stock_platform.db.models import FundamentalsAnnual, FundamentalsQuarterly
 from stock_platform.jobs.refresh_eod_candles import RefreshSummary, refresh_eod_candles
 from stock_platform.ops import build_data_health_report
+from stock_platform.ops.nse_verification import verify_saved
 from stock_platform.ui.components.common import is_hosted_demo_mode, render_hosted_demo_empty_state
 from stock_platform.ui.components.layout import render_page_shell
 
@@ -52,6 +56,8 @@ def _summary_frame(summary: RefreshSummary) -> pd.DataFrame:
                 "status": (
                     "failed"
                     if outcome.error
+                    else "preview"
+                    if summary.dry_run
                     else ("skipped" if outcome.skipped_reason else "completed")
                 ),
                 "source": outcome.source,
@@ -59,7 +65,7 @@ def _summary_frame(summary: RefreshSummary) -> pd.DataFrame:
                 "fetched_rows": outcome.fetched_rows,
                 "price_rows": outcome.price_rows_inserted + outcome.price_rows_updated,
                 "indicator_rows": outcome.technical_rows_inserted + outcome.technical_rows_updated,
-                "score": outcome.composite_score,
+                "legacy audit": outcome.composite_score,
                 "note": outcome.error or outcome.skipped_reason or "",
             }
             for outcome in summary.outcomes
@@ -68,12 +74,34 @@ def _summary_frame(summary: RefreshSummary) -> pd.DataFrame:
 
 
 def _render_refresh_summary(summary: RefreshSummary) -> None:
-    st.success(
-        "Dry run completed." if summary.dry_run else f"Refresh run #{summary.run_id} completed."
-    )
+    evidence = load_grid()
+    if not summary.dry_run:
+        st.caption(
+            f"Reviewed final session {evidence.final} IST"
+            if evidence
+            else "Final session unknown. History only."
+        )
+    if summary.dry_run and summary.failed_symbols:
+        st.warning("Preview failed. Check the reasons in the results below.")
+    if summary.dry_run:
+        st.info("Preview only. No database rows written or indicators computed.")
+        if summary.review_id:
+            st.caption("Review all five results. Copy this review ID to apply just this batch.")
+            st.code(summary.review_id)
+    elif summary.run_id is None:
+        if summary.failed_symbols:
+            st.error("Batch rejected. No prices or scores were written.")
+        else:
+            st.success("All rows already present. Nothing changed.")
+    elif summary.failed_symbols or summary.skipped_symbols:
+        st.warning(
+            f"Run #{summary.run_id} incomplete · {summary.failed_symbols} failed, {summary.skipped_symbols} skipped or history only."
+        )
+    else:
+        st.success(f"Refresh #{summary.run_id} completed.")
     run_cols = st.columns(5)
     run_cols[0].metric("Requested", summary.requested_symbols)
-    run_cols[1].metric("Successful", summary.successful_symbols)
+    run_cols[1].metric("Responses with rows", sum(o.fetched_rows > 0 for o in summary.outcomes))
     run_cols[2].metric("Failed", summary.failed_symbols)
     run_cols[3].metric("Price rows", summary.price_rows_upserted)
     run_cols[4].metric("Scores", summary.composite_scores_saved)
@@ -92,14 +120,42 @@ def _render_refresh_summary(summary: RefreshSummary) -> None:
             f"{fallback_count} symbol(s) used provider fallback or had a provider warning. "
             "Review the fallback_reason column before trusting scanner output."
         )
-    st.dataframe(_summary_frame(summary), width="stretch", hide_index=True)
+    st.dataframe(
+        _summary_frame(summary),
+        width="stretch",
+        hide_index=True,
+        column_order=[
+            "symbol",
+            "status",
+            "note",
+            "source",
+            "fetched_rows",
+            "price_rows",
+            "indicator_rows",
+            "legacy audit",
+            "fallback_reason",
+        ],
+        column_config={
+            "symbol": "Stock",
+            "status": "Status",
+            "note": "Details",
+            "source": "Source",
+            "fetched_rows": "Rows checked",
+            "price_rows": "Prices saved",
+            "indicator_rows": "Indicators saved",
+            "legacy audit": "Audit score",
+            "fallback_reason": "Fallback",
+        },
+    )
 
 
 def _read_uploaded_fundamentals(uploaded_file) -> pd.DataFrame:
     name = str(uploaded_file.name).lower()
-    if name.endswith((".xlsx", ".xls")):
-        return pd.read_excel(uploaded_file)
-    return pd.read_csv(uploaded_file)
+    if name.endswith(".xlsx"):
+        return pd.read_excel(uploaded_file, keep_default_na=False)
+    if not name.endswith(".csv"):
+        raise ValueError("Use CSV or XLSX")
+    return pd.read_csv(uploaded_file, keep_default_na=False)
 
 
 def _fundamentals_source_mix() -> pd.DataFrame:
@@ -165,339 +221,460 @@ if is_hosted_demo_mode():
     st.divider()
 
 
-st.subheader("Manual Fundamentals Import")
-st.caption(
-    "Upload your own CSV/Excel export, preview validation warnings, then import source-labelled "
-    "annual or quarterly fundamentals. This does not scrape Screener or call trading APIs."
-)
-with st.expander("Import CSV or Excel fundamentals", expanded=False):
-    uploaded_fundamentals = st.file_uploader(
-        "Fundamentals file",
-        type=["csv", "xlsx", "xls"],
-        help=(
-            "Expected columns include symbol, fiscal_year, and financial fields such as "
-            "revenue/sales, net_income/net_profit/PAT, total_assets, total_liabilities, "
-            "shares_outstanding, and market_cap. Quarterly imports also need fiscal_quarter."
-        ),
+settings = get_settings()
+private = private_source(settings.daily_source)
+grid = load_grid()
+labels = ["Overview", "Refresh prices", "Import accounts"]
+if settings.app_env.lower() != "production":
+    labels.insert(1, "Verify with NSE")
+sections = dict(zip(labels, st.tabs(labels), strict=True))
+if "Verify with NSE" in sections:
+    with sections["Verify with NSE"]:
+        st.subheader("Compare saved prices with NSE MCP")
+        st.caption(
+            "On demand for RELIANCE, TCS, INFY, HDFCBANK and ICICIBANK. Two reviewed sessions. Only public symbols and dates leave this device. No changes to prices or scores."
+        )
+        if st.button("Compare five companies with NSE MCP"):
+            with (
+                st.spinner("Checking NSE EQ history and corporate actions..."),
+                get_session() as session,
+            ):
+                comparison = verify_saved(session)
+            if len(comparison) == 10 and all(
+                item["status"] == "OHLCV match" for item in comparison
+            ):
+                st.success(
+                    "All ten OHLCV observations agree. NSE returned no corporate actions for the pair."
+                )
+            else:
+                st.warning(
+                    "Verification incomplete. Review dates, price basis, actions and provider differences."
+                )
+            st.caption(
+                "NSE Bhavcopy, unadjusted INR and shares. Check time is local retrieval time. Publication time and delay are unavailable. Private viewing only."
+            )
+            # Static tables avoid offering a download of the reference feed.
+            fields = ["open", "high", "low", "close", "volume"]
+            st.table(
+                pd.DataFrame(
+                    [
+                        {k: v for k, v in item.items() if not k.startswith(("NSE ", "Saved "))}
+                        for item in comparison
+                    ]
+                )
+            )
+            with st.expander("Compare individual observations"):
+                details = [
+                    {
+                        "symbol": item["symbol"],
+                        "session": item["session"],
+                        "source": key,
+                        **{field: item[f"{key} {field}"] for field in fields},
+                    }
+                    for item in comparison
+                    if "NSE close" in item
+                    for key in ("Saved", "NSE")
+                ]
+                if details:
+                    st.table(pd.DataFrame(details))
+
+
+with sections["Refresh prices"]:
+    st.subheader("Daily prices")
+    st.caption(
+        f"Source · {settings.daily_source}   /   Last reviewed session · {grid.final if grid else 'Unconfirmed'}"
     )
-    import_cols = st.columns(4)
-    with import_cols[0]:
-        statement_type = st.selectbox("Statement type", ["annual", "quarterly"])
-    with import_cols[1]:
-        source_label = st.text_input("Source label", value="manual_screener_export")
-    with import_cols[2]:
-        values_in_crores = st.checkbox(
-            "Rupee values are in crore",
-            value=True,
-            help="Screener-style exports usually show rupee amounts in crore. EPS is not scaled.",
+    if settings.daily_setup:
+        st.info(settings.daily_setup + " Check Settings for source access.")
+    if private:
+        st.write("**Five stocks, one batch**")
+        st.caption(" · ".join(symbol.removesuffix(".NS") for symbol in PILOT))
+        if not grid:
+            st.warning(
+                "Preview needs a reviewed calendar, final close, source basis and action history. See docs/DAILY_REFRESH.md."
+            )
+        blocked = bool(settings.daily_setup) or not grid
+        st.markdown("**1. Preview changes**")
+        st.caption(
+            "Check dates, coverage and proposed additions. This step leaves the database unchanged."
         )
-    with import_cols[3]:
-        allow_partial = st.checkbox(
-            "Allow partial import",
-            value=False,
-            help="Off by default. When off, rows with validation errors block the import.",
+        if st.button(
+            "Preview five stocks", type="primary", disabled=blocked, icon=":material/visibility:"
+        ):
+            with st.spinner("Checking all five stocks…"):
+                preview = refresh_eod_candles(universe="pilot_five", dry_run=True)
+            _render_refresh_summary(preview)
+        with st.expander("2. Save a reviewed batch"):
+            st.caption(
+                "Confirm storage rights, the price basis, corporate actions and a restorable backup. A changed input requires a new preview."
+            )
+            with st.form("private_eod_confirmation", clear_on_submit=True):
+                receipt = st.text_input("Review ID", placeholder="Paste the ID from the preview")
+                note = st.text_input("Run note", value="Reviewed private batch")
+                confirmed = st.checkbox("I reviewed all five results and want to save this batch.")
+                apply = st.form_submit_button("Save reviewed batch", disabled=blocked)
+            if apply:
+                if not confirmed or not receipt.strip():
+                    st.warning("Enter the preview ID and confirm the review before saving.")
+                else:
+                    with st.spinner("Rechecking the preview before saving…"):
+                        result = refresh_eod_candles(
+                            universe="pilot_five",
+                            dry_run=False,
+                            review_id=receipt.strip(),
+                            note=note,
+                        )
+                    _render_refresh_summary(result)
+    else:
+        universes = list_available_universes()
+        if not universes:
+            st.info("No configured universe list found yet.")
+        else:
+            with st.form("manual_eod_refresh_form"):
+                left, middle, right = st.columns(3)
+                with left:
+                    refresh_universe = st.selectbox("Universe", universes, index=0)
+                    try:
+                        refresh_symbols = load_universe(refresh_universe)
+                        refresh_universe_error = None
+                    except (FileNotFoundError, KeyError) as exc:
+                        refresh_symbols = []
+                        refresh_universe_error = str(exc)
+                    large_universe = (
+                        refresh_universe == "all_nse_listed" or len(refresh_symbols) > 500
+                    )
+                    dry_run = st.checkbox(
+                        "Dry run only",
+                        value=True,
+                        help="Fetch and validate data without writing rows to the database.",
+                    )
+                with middle:
+                    batch_size = st.number_input(
+                        "Batch size",
+                        min_value=1,
+                        max_value=max(1, len(refresh_symbols)),
+                        value=_batch_defaults(refresh_universe, len(refresh_symbols), 5),
+                        step=25 if large_universe else 1,
+                        disabled=not refresh_symbols,
+                        help="Use small batches first. Increase after a successful dry run.",
+                    )
+                    batch_start = st.number_input(
+                        "Start at symbol #",
+                        min_value=1,
+                        max_value=max(1, len(refresh_symbols)),
+                        value=1,
+                        step=int(batch_size),
+                        disabled=not refresh_symbols,
+                    )
+                    initial_history_days = st.number_input(
+                        "Initial backfill days",
+                        min_value=30,
+                        max_value=3650,
+                        value=365 * 5,
+                        step=30,
+                    )
+                with right:
+                    overlap_days = st.number_input(
+                        "Overlap days",
+                        min_value=0,
+                        max_value=30,
+                        value=5,
+                        step=1,
+                        help="Recent days to re-fetch so corrected bars can update.",
+                    )
+                    note = st.text_input("Run note", value="manual Streamlit refresh")
+                run_refresh = st.form_submit_button(
+                    "Run EOD Refresh",
+                    disabled=bool(settings.daily_setup),
+                    type="primary",
+                    help="Start with Dry run only. Uncheck dry run when the result looks sensible.",
+                )
+
+            if run_refresh:
+                if refresh_universe_error:
+                    st.warning(refresh_universe_error)
+                else:
+                    batch_symbols, batch_from, batch_to = _batch_range(
+                        refresh_symbols,
+                        int(batch_start),
+                        int(batch_size),
+                    )
+                    if large_universe:
+                        st.warning(
+                            f"Running large-universe batch {batch_from:,}-{batch_to:,}. "
+                            "Keep dry run enabled until the provider/source mix looks sensible."
+                        )
+                    with st.spinner("Refreshing saved market data. This can take a few minutes..."):
+                        summary = refresh_eod_candles(
+                            universe=batch_symbols,
+                            initial_history_days=int(initial_history_days),
+                            incremental_overlap_days=int(overlap_days),
+                            dry_run=bool(dry_run),
+                            note=(
+                                f"{note} | universe={refresh_universe} batch={batch_from}-{batch_to}"
+                            ),
+                        )
+                    _render_refresh_summary(summary)
+
+
+with sections["Import accounts"]:
+    st.subheader("Import financial statements")
+    st.caption(
+        "Upload your own CSV/Excel export, preview validation warnings, then import source-labelled "
+        "annual or quarterly fundamentals. This does not scrape Screener or call trading APIs."
+    )
+    with st.expander("Import CSV or Excel fundamentals", expanded=False):
+        uploaded_fundamentals = st.file_uploader(
+            "Fundamentals file",
+            type=["csv", "xlsx"],
+            help=(
+                "Expected columns include symbol, fiscal_year, and financial fields such as "
+                "revenue/sales, net_income/net_profit/PAT, total_assets, total_liabilities, "
+                "shares_outstanding, and market_cap. Quarterly imports also need fiscal_quarter."
+            ),
         )
+        import_cols = st.columns(4)
+        with import_cols[0]:
+            statement_type = st.selectbox("Statement type", ["annual", "quarterly"])
+        with import_cols[1]:
+            source_label = st.text_input("Source label", value="manual_screener_export")
+        with import_cols[2]:
+            amounts = st.selectbox("Amounts excluding EPS", ["INR", "INR crore"], index=None)
+            values_in_crores = None if amounts is None else amounts == "INR crore"
+            share_unit = st.selectbox("Shares outstanding", ["shares", "crore shares"], index=None)
+        with import_cols[3]:
+            allow_partial = st.checkbox(
+                "Allow partial import",
+                value=False,
+                help="Off by default. When off, rows with validation errors block the import.",
+            )
 
-    if uploaded_fundamentals is not None:
-        try:
-            uploaded_frame = _read_uploaded_fundamentals(uploaded_fundamentals)
-        except Exception as exc:  # noqa: BLE001
-            uploaded_frame = pd.DataFrame()
-            st.error(f"Could not read fundamentals file: {type(exc).__name__}: {exc}")
+        if uploaded_fundamentals is not None:
+            try:
+                uploaded_frame = _read_uploaded_fundamentals(uploaded_fundamentals)
+            except Exception:  # noqa: BLE001
+                uploaded_frame = pd.DataFrame()
+                st.error("Cannot read file. Use CSV or XLSX with openpyxl installed.")
 
-        if not uploaded_frame.empty:
-            preview = import_manual_fundamentals(
-                uploaded_frame,
-                statement_type=statement_type,
-                source=source_label,
-                values_in_crores=values_in_crores,
-                allow_partial=allow_partial,
-                dry_run=True,
-            ).preview
-            metric_cols = st.columns(4)
-            metric_cols[0].metric("Rows", preview.rows)
-            metric_cols[1].metric("Symbols", preview.symbols)
-            metric_cols[2].metric("Symbols with errors", len(preview.errors))
-            metric_cols[3].metric("Symbols with warnings", len(preview.warnings))
+            if not uploaded_frame.empty:
+                preview = import_manual_fundamentals(
+                    uploaded_frame,
+                    statement_type=statement_type,
+                    source=source_label,
+                    values_in_crores=values_in_crores,
+                    share_unit=share_unit,
+                    allow_partial=allow_partial,
+                    dry_run=True,
+                ).preview
+                metric_cols = st.columns(4)
+                metric_cols[0].metric("Rows", preview.rows)
+                metric_cols[1].metric("Symbols", preview.symbols)
+                metric_cols[2].metric("Symbols with errors", len(preview.errors))
+                metric_cols[3].metric("Symbols with warnings", len(preview.warnings))
 
-            if preview.errors:
-                st.error(
-                    "Validation found errors. Keep partial import off unless you intentionally "
-                    "want to save incomplete research data with visible source labels."
-                )
-                st.dataframe(
-                    pd.DataFrame(
-                        [
-                            {"symbol": symbol, "errors": "; ".join(errors)}
-                            for symbol, errors in preview.errors.items()
-                        ]
-                    ),
-                    width="stretch",
-                    hide_index=True,
-                )
-            if preview.warnings:
-                with st.expander("Validation warnings", expanded=False):
+                if preview.errors:
+                    st.error(
+                        "Partial mode skips all rows for each rejected symbol. File errors block the upload."
+                    )
                     st.dataframe(
                         pd.DataFrame(
                             [
-                                {"symbol": symbol, "warnings": "; ".join(warnings)}
-                                for symbol, warnings in preview.warnings.items()
+                                {"symbol": symbol, "errors": "; ".join(errors)}
+                                for symbol, errors in preview.errors.items()
                             ]
                         ),
                         width="stretch",
                         hide_index=True,
                     )
+                if preview.warnings:
+                    with st.expander("Validation warnings", expanded=False):
+                        st.dataframe(
+                            pd.DataFrame(
+                                [
+                                    {"symbol": symbol, "warnings": "; ".join(warnings)}
+                                    for symbol, warnings in preview.warnings.items()
+                                ]
+                            ),
+                            width="stretch",
+                            hide_index=True,
+                        )
 
-            st.caption("Normalized preview, first 25 rows")
-            st.dataframe(preview.normalized_frame.head(25), width="stretch", hide_index=True)
+                st.caption("Normalized preview, first 25 rows")
+                st.dataframe(preview.normalized_frame.head(25), width="stretch", hide_index=True)
 
-            import_disabled = bool(preview.errors) and not allow_partial
-            if st.button(
-                "Import fundamentals to database",
-                type="primary",
-                disabled=import_disabled,
-            ):
-                result = import_manual_fundamentals(
-                    uploaded_frame,
-                    statement_type=statement_type,
-                    source=source_label,
-                    values_in_crores=values_in_crores,
-                    allow_partial=allow_partial,
-                    dry_run=False,
+                import_disabled = "file" in preview.errors or (
+                    bool(preview.errors) and not allow_partial
                 )
-                st.success(
-                    f"Import complete: {result.inserted} inserted, "
-                    f"{result.updated} updated, {result.skipped} skipped."
-                )
-                st.info(
-                    "Open Stock Research > Fundamentals to inspect imported rows. "
-                    "Treat imported fundamentals as research data, not investment advice."
-                )
+                if st.button(
+                    "Import fundamentals to database",
+                    type="primary",
+                    disabled=import_disabled,
+                ):
+                    result = import_manual_fundamentals(
+                        uploaded_frame,
+                        statement_type=statement_type,
+                        source=source_label,
+                        values_in_crores=values_in_crores,
+                        share_unit=share_unit,
+                        allow_partial=allow_partial,
+                        dry_run=False,
+                    )
+                    st.success(
+                        f"Import complete: {result.inserted} inserted, "
+                        f"{result.updated} updated, {result.skipped} skipped."
+                    )
+                    st.info(
+                        "Open Stock Research > Financial statements to inspect imported rows. "
+                        "These rows stay separate from Financial Research."
+                    )
 
-    mix = _fundamentals_source_mix()
-    if mix.empty:
-        st.info("No persisted fundamentals rows yet.")
+        mix = _fundamentals_source_mix()
+        if mix.empty:
+            st.info("No persisted fundamentals rows yet.")
+        else:
+            st.caption("Persisted fundamentals source mix")
+            st.dataframe(mix, width="stretch", hide_index=True)
+
+
+with sections["Overview"]:
+    report = build_data_health_report()
+    latest_run = report.recent_refresh_runs[0] if report.recent_refresh_runs else None
+    if latest_run and latest_run.status != "completed":
+        st.warning(
+            "Latest job incomplete or failed. Verify each symbol before relying on this run."
+        )
+    cols = st.columns(4)
+    cols[0].metric("Last refresh", f"#{latest_run.run_id}" if latest_run else "None")
+    cols[1].metric("Refresh status", latest_run.status.title() if latest_run else "No refresh")
+    cols[2].metric("Latest source", latest_run.source if latest_run else "N/A")
+    cols[3].metric("EOD source", settings.daily_source)
+
+    st.caption(f"Data Health generated at {report.generated_at.strftime('%H:%M:%S')}")
+
+    coverage_cols = st.columns(3)
+    price = report.price_coverage
+    score = report.composite_score_coverage
+    inst = report.instrument_coverage
+    coverage_cols[0].metric("Price rows", f"{price.total_rows:,}" if price else "0")
+    coverage_cols[1].metric("Composite rows", f"{score.total_rows:,}" if score else "0")
+    coverage_cols[2].metric("Instrument rows", f"{inst.total:,}" if inst else "0")
+
+    st.subheader("Recent Refresh Runs")
+    if not report.recent_refresh_runs:
+        st.info("No refresh runs recorded yet.")
     else:
-        st.caption("Persisted fundamentals source mix")
-        st.dataframe(mix, width="stretch", hide_index=True)
-
-st.divider()
-
-
-st.subheader("Run Daily EOD Refresh")
-st.caption(
-    "Manual local refresh for prices, indicators, signal audit, and persisted Research "
-    "Conviction scores. This does not touch portfolio, holdings, funds, orders, or trading APIs."
-)
-
-universes = list_available_universes()
-if not universes:
-    st.info("No configured universe list found yet.")
-else:
-    with st.form("manual_eod_refresh_form"):
-        left, middle, right = st.columns(3)
-        with left:
-            refresh_universe = st.selectbox("Universe", universes, index=0)
-            try:
-                refresh_symbols = load_universe(refresh_universe)
-                refresh_universe_error = None
-            except (FileNotFoundError, KeyError) as exc:
-                refresh_symbols = []
-                refresh_universe_error = str(exc)
-            large_universe = refresh_universe == "all_nse_listed" or len(refresh_symbols) > 500
-            dry_run = st.checkbox(
-                "Dry run only",
-                value=True,
-                help="Fetch and validate data without writing rows to the database.",
-            )
-        with middle:
-            batch_size = st.number_input(
-                "Batch size",
-                min_value=1,
-                max_value=max(1, len(refresh_symbols)),
-                value=_batch_defaults(refresh_universe, len(refresh_symbols), 5),
-                step=25 if large_universe else 1,
-                disabled=not refresh_symbols,
-                help="Use small batches first. Increase after a successful dry run.",
-            )
-            batch_start = st.number_input(
-                "Start at symbol #",
-                min_value=1,
-                max_value=max(1, len(refresh_symbols)),
-                value=1,
-                step=int(batch_size),
-                disabled=not refresh_symbols,
-            )
-            initial_history_days = st.number_input(
-                "Initial backfill days",
-                min_value=30,
-                max_value=3650,
-                value=365 * 5,
-                step=30,
-            )
-        with right:
-            overlap_days = st.number_input(
-                "Overlap days",
-                min_value=0,
-                max_value=30,
-                value=5,
-                step=1,
-                help="Recent days to re-fetch so corrected bars can update.",
-            )
-            note = st.text_input("Run note", value="manual Streamlit refresh")
-
-        run_refresh = st.form_submit_button(
-            "Run EOD Refresh",
-            type="primary",
-            help="Start with Dry run only. Uncheck dry run when the result looks sensible.",
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "run_id": run.run_id,
+                        "universe": run.universe,
+                        "source": run.source,
+                        "status": run.status,
+                        "successful": run.successful_symbols,
+                        "failed": run.failed_symbols,
+                        "price_rows": run.price_rows_upserted,
+                        "indicator_rows": run.technical_rows_upserted,
+                        "finished_at": run.finished_at,
+                    }
+                    for run in report.recent_refresh_runs
+                ]
+            ),
+            width="stretch",
+            hide_index=True,
         )
 
-    if run_refresh:
-        if refresh_universe_error:
-            st.warning(refresh_universe_error)
-        else:
-            batch_symbols, batch_from, batch_to = _batch_range(
-                refresh_symbols,
-                int(batch_start),
-                int(batch_size),
-            )
-            if large_universe:
-                st.warning(
-                    f"Running large-universe batch {batch_from:,}-{batch_to:,}. "
-                    "Keep dry run enabled until the provider/source mix looks sensible."
-                )
-            with st.spinner("Refreshing saved market data. This can take a few minutes..."):
-                summary = refresh_eod_candles(
-                    universe=batch_symbols,
-                    initial_history_days=int(initial_history_days),
-                    incremental_overlap_days=int(overlap_days),
-                    dry_run=bool(dry_run),
-                    note=(f"{note} | universe={refresh_universe} batch={batch_from}-{batch_to}"),
-                )
-            _render_refresh_summary(summary)
-
-st.divider()
-
-cols = st.columns(4)
-cols[0].metric("Last refresh", f"#{latest_run.run_id}" if latest_run else "None")
-cols[1].metric("Refresh status", latest_run.status.title() if latest_run else "No refresh")
-cols[2].metric("Latest source", latest_run.source if latest_run else "N/A")
-cols[3].metric("Kite token", "Configured" if report.kite_token.configured else "Missing")
-
-st.caption(f"Data Health generated at {report.generated_at.strftime('%H:%M:%S')}")
-
-coverage_cols = st.columns(3)
-price = report.price_coverage
-score = report.composite_score_coverage
-inst = report.instrument_coverage
-coverage_cols[0].metric("Price rows", f"{price.total_rows:,}" if price else "0")
-coverage_cols[1].metric("Composite rows", f"{score.total_rows:,}" if score else "0")
-coverage_cols[2].metric("Instrument rows", f"{inst.total:,}" if inst else "0")
-
-st.subheader("Recent Refresh Runs")
-if not report.recent_refresh_runs:
-    st.info("No refresh runs recorded yet.")
-else:
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "run_id": run.run_id,
-                    "universe": run.universe,
-                    "source": run.source,
-                    "status": run.status,
-                    "successful": run.successful_symbols,
-                    "failed": run.failed_symbols,
-                    "price_rows": run.price_rows_upserted,
-                    "indicator_rows": run.technical_rows_upserted,
-                    "finished_at": run.finished_at,
-                }
-                for run in report.recent_refresh_runs
-            ]
-        ),
-        width="stretch",
-        hide_index=True,
-    )
-
-st.subheader("Stale Symbols")
-if not report.stale_symbols:
-    st.success("No stale persisted symbols at the current threshold.")
-else:
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "symbol": row.symbol,
-                    "latest_trade_date": row.latest_trade_date,
-                    "days_stale": row.days_stale,
-                }
-                for row in report.stale_symbols
-            ]
-        ),
-        width="stretch",
-        hide_index=True,
-    )
-
-st.subheader("Index Membership History")
-membership = report.index_membership_coverage
-if membership is None or membership.active_members == 0:
-    st.warning(
-        "No active Nifty 50 membership snapshot is recorded yet. Run "
-        "`scripts\\refresh_index_membership.ps1 -Universe nifty_50`."
-    )
-else:
-    member_cols = st.columns(4)
-    member_cols[0].metric("Index", membership.index_name)
-    member_cols[1].metric("Active members", membership.active_members)
-    member_cols[2].metric("Total periods", membership.total_periods)
-    member_cols[3].metric(
-        "Historical backfill",
-        "Ready" if membership.historical_backfill_ready else "Pending",
-    )
+    st.subheader("Stale Symbols")
     st.caption(
-        "This guards backtests against using today's index list for old dates. "
-        "Current snapshots are useful, but archived historical constituent files are still needed "
-        "for fully survivorship-safe long-range backtests."
+        f"{report.stale_total} stale by age, showing up to {len(report.stale_symbols)}. This does not confirm session coverage."
     )
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "index": membership.index_name,
-                    "active_members": membership.active_members,
-                    "total_periods": membership.total_periods,
-                    "earliest_from_date": membership.earliest_from_date,
-                    "latest_from_date": membership.latest_from_date,
-                    "latest_observed_at": membership.latest_observed_at,
-                    "source_url": membership.source_url,
-                }
-            ]
-        ),
-        width="stretch",
-        hide_index=True,
-    )
-    if membership.warning:
-        st.warning(membership.warning)
+    if not report.stale_total:
+        st.info(
+            "No saved names exceeded the age threshold. Missing names are not covered by this check."
+        )
+    else:
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "symbol": row.symbol,
+                        "latest_trade_date": row.latest_trade_date,
+                        "days_stale": row.days_stale,
+                    }
+                    for row in report.stale_symbols
+                ]
+            ),
+            width="stretch",
+            hide_index=True,
+        )
 
-st.subheader("Source Mix")
-if price and price.by_source:
-    total_rows = max(1, int(price.total_rows))
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "source": source,
-                    "rows": rows,
-                    "share_pct": round((int(rows) / total_rows) * 100, 1),
-                    "preferred": "Yes" if str(source).lower() == "kite" else "Fallback/other",
-                }
-                for source, rows in sorted(
-                    price.by_source.items(), key=lambda item: item[1], reverse=True
-                )
-            ]
-        ),
-        width="stretch",
-        hide_index=True,
+    st.subheader("Index Membership History")
+    membership = report.index_membership_coverage
+    if membership is None or membership.active_members == 0:
+        st.warning(
+            "No active Nifty 50 membership snapshot is recorded yet. Run "
+            "`scripts\\refresh_index_membership.ps1 -Universe nifty_50`."
+        )
+    else:
+        member_cols = st.columns(4)
+        member_cols[0].metric("Index", membership.index_name)
+        member_cols[1].metric("Active members", membership.active_members)
+        member_cols[2].metric("Total periods", membership.total_periods)
+        member_cols[3].metric(
+            "Historical backfill",
+            "Ready" if membership.historical_backfill_ready else "Pending",
+        )
+        st.caption(
+            "This guards backtests against using today's index list for old dates. "
+            "Current snapshots are useful, but archived historical constituent files are still needed "
+            "for fully survivorship-safe long-range backtests."
+        )
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "index": membership.index_name,
+                        "active_members": membership.active_members,
+                        "total_periods": membership.total_periods,
+                        "earliest_from_date": membership.earliest_from_date,
+                        "latest_from_date": membership.latest_from_date,
+                        "latest_observed_at": membership.latest_observed_at,
+                        "source_url": membership.source_url,
+                    }
+                ]
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+        if membership.warning:
+            st.warning(membership.warning)
+
+    st.subheader("Source Mix")
+    st.caption(
+        "Unconfirmed rows are retained separately. Refresh them after confirming final publication to include them in calculations."
     )
-else:
-    st.info("No persisted price rows yet.")
+    if price and price.by_source:
+        total_rows = max(1, int(price.total_rows))
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "source": source,
+                        "rows": rows,
+                        "share_pct": round((int(rows) / total_rows) * 100, 1),
+                        "preferred": "Excluded"
+                        if str(source).startswith("unconfirmed:")
+                        else "Yes"
+                        if str(source).lower() == settings.daily_source
+                        else "Other",
+                    }
+                    for source, rows in sorted(
+                        price.by_source.items(), key=lambda item: item[1], reverse=True
+                    )
+                ]
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+    else:
+        st.info("No persisted price rows yet.")

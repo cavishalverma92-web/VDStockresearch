@@ -114,7 +114,7 @@ def test_market_data_provider_falls_back_when_kite_call_fails() -> None:
     assert yfinance.called is True
     assert frame.attrs["source"] == "yfinance"
     assert "Kite data unavailable" in frame.attrs["fallback_reason"]
-    assert "kite offline" in frame.attrs["fallback_reason"]
+    assert "kite offline" not in frame.attrs["fallback_reason"]
 
 
 def test_market_data_provider_explains_missing_kite_access_token() -> None:
@@ -148,3 +148,30 @@ def test_market_data_provider_uses_kite_when_available() -> None:
     assert kite.called is True
     assert yfinance.called is False
     assert frame.attrs["source"] == "kite"
+
+
+def test_no_bse_alias_or_stale_ltp():
+    import pytest
+
+    p = MarketDataProvider(provider_name="yfinance", yfinance_provider=_FakeYfinanceProvider())
+    with pytest.raises(ValueError):
+        p.get_ltp(["A.BO"])
+    row = p.get_ltp(["RELIANCE.NS"]).iloc[0]
+    assert pd.isna(row.ltp) and row.prior_close == 102.5 and row.effective_date == date(2026, 1, 5)
+
+
+def test_private_exception_not_logged(monkeypatch):
+    from unittest.mock import Mock
+
+    from stock_platform.data.providers import market_data_provider
+
+    log = Mock()
+    monkeypatch.setattr(market_data_provider, "log", log)
+    kite = _FakeKiteProvider()
+    kite.get_historical_candles = Mock(side_effect=RuntimeError("PRIVATE_MARKER_09"))
+    p = MarketDataProvider(
+        provider_name="kite", kite_provider=kite, yfinance_provider=_FakeYfinanceProvider()
+    )
+    frame = p.get_ohlcv("RELIANCE.NS", date(2026, 1, 1), date(2026, 1, 10))
+    assert log.warning.called
+    assert "PRIVATE_MARKER_09" not in str((log.mock_calls, frame.attrs, p.last_warning))

@@ -8,15 +8,21 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 
+from stock_platform.analytics.session_bars import load_grid, resolve_bars, score_source
 from stock_platform.analytics.signals import scan_technical_signals
 from stock_platform.analytics.signals.audit import save_signal_audit
 from stock_platform.analytics.technicals import add_technical_indicators
 from stock_platform.config import get_settings, get_universe_config
 from stock_platform.data.providers import MarketDataProvider
+from stock_platform.data.providers.private_eod import EodError
+from stock_platform.data.repositories.price_daily import fetch_price_daily, resolve_direct_bars
 from stock_platform.data.validators import OHLCVValidationError, validate_ohlcv
 from stock_platform.data.validators.ohlcv_validator import ValidationReport
+from stock_platform.db import get_session
 from stock_platform.ui.components.common import (
+    desk_link,
     normalize_user_symbol,
     research_universe_options,
 )
@@ -47,7 +53,7 @@ class StockContext:
     saved_signal_count: int
 
 
-def render_stock_sidebar() -> StockInputs:
+def render_stock_inputs() -> StockInputs:
     settings = get_settings()
     universe = get_universe_config()
     starter = universe.get("starter_watchlist", ["RELIANCE.NS"])
@@ -60,39 +66,40 @@ def render_stock_sidebar() -> StockInputs:
     else:
         default_index = 0
 
-    with st.sidebar:
-        st.header("Research a stock")
-        symbol = st.selectbox(
-            "Ticker",
-            options=options,
-            index=default_index,
-            help="Use .NS for NSE stocks. Type to filter.",
+    ticker, controls = st.columns([2, 1], vertical_alignment="bottom")
+    raw = ticker.selectbox(
+        "Stock ticker",
+        key="stock_research_ticker",
+        options=options,
+        index=default_index,
+        accept_new_options=True,
+        placeholder="Search or enter a ticker",
+        help="Enter an NSE symbol such as TCS or TCS.NS.",
+    )
+    symbol, note = normalize_user_symbol(raw or "")
+    if not symbol:
+        st.info("Choose a stock to begin.")
+        st.stop()
+    if note:
+        st.caption(note)
+    st.session_state["research_symbol"] = symbol
+    today = date.today()
+    with controls.popover("Dates & sizing", icon=":material/tune:", width="stretch"):
+        start = st.date_input(
+            "Start date", value=today - timedelta(days=5 * 365), max_value=today - timedelta(days=1)
         )
-        custom = st.text_input(
-            "Or enter a ticker not in the list",
-            value="",
-            placeholder="e.g. RVNL or BHEL.NS",
-        )
-        if custom.strip():
-            symbol, note = normalize_user_symbol(custom)
-            if note:
-                st.caption(note)
-            st.session_state.pop("research_symbol", None)
-
-        today = date.today()
-        start = st.date_input("Start date", value=today - timedelta(days=5 * 365), max_value=today)
         end = st.date_input(
             "End date", value=today, min_value=start + timedelta(days=1), max_value=today
         )
-        st.markdown("---")
-        st.caption(f"Market data provider: `{settings.market_data_provider}`")
-        st.caption(f"Fundamentals provider: `{settings.provider_fundamentals}`")
         portfolio_value = st.number_input(
-            "Portfolio value for position sizing",
+            "Example capital (₹)",
             min_value=0.0,
             value=1_000_000.0,
             step=50_000.0,
-            help="Educational risk sizing only.",
+            help="Used only for educational position sizing.",
+        )
+        st.caption(
+            f"Price source · {settings.daily_source}   /   Accounts · {settings.provider_fundamentals}"
         )
 
     return StockInputs(symbol=symbol, start=start, end=end, portfolio_value=portfolio_value)
@@ -100,40 +107,99 @@ def render_stock_sidebar() -> StockInputs:
 
 def load_stock_context(inputs: StockInputs) -> StockContext:
     provider = MarketDataProvider()
+    saved_history = False
     with st.spinner(f"Loading {inputs.symbol}..."):
         try:
             df = provider.get_ohlcv(symbol=inputs.symbol, start=inputs.start, end=inputs.end)
-        except Exception as exc:  # noqa: BLE001
-            log.exception("Download failed for {}: {}", inputs.symbol, exc)
-            st.error(f"Could not fetch data for **{inputs.symbol}**: {exc}")
+        except EodError as exc:
+            st.warning(
+                get_settings().daily_setup
+                or f"Daily provider unavailable ({exc}). Checking saved prices."
+            )
+            try:
+                with get_session() as session:
+                    df = fetch_price_daily(
+                        session, inputs.symbol, start=inputs.start, end=inputs.end
+                    )
+            except SQLAlchemyError:
+                st.error("No price data available. Check local database setup in Data Health.")
+                st.stop()
+            saved_history = True
+        except RuntimeError as exc:
+            if str(exc) == "YAHOO_MISSING_CONFIRMED_CLOSE":
+                st.error(
+                    "No price data for the confirmed close. The Yahoo reply ended early or lacked a complete bar."
+                )
+                st.info("Check the saved session on Market Today or source setup in Data Health.")
+            else:
+                st.error(f"No price data passed provider checks for **{inputs.symbol}**.")
+            st.stop()
+        except Exception:  # noqa: BLE001
+            log.warning("Download failed for {}: {}", inputs.symbol, "FAILED")
+            st.error(f"Could not fetch data for **{inputs.symbol}**")
             st.stop()
 
     if df.empty:
-        st.error(f"No price data was returned for **{inputs.symbol}**.")
         st.info(
-            "The symbol may be stale, the date range may have no trading days, "
-            "or the provider may not have data for it."
+            f"No prices for **{inputs.symbol}** in this range. Try another ticker, widen the dates or check the saved coverage."
         )
+        desk_link("80_data_health", "Check price coverage", "health_and_safety")
         st.stop()
 
+    if saved_history:
+        saved_selection = resolve_bars(df, inputs.symbol, load_grid())
+        if saved_selection.reason:
+            st.warning(saved_selection.reason)
+            st.dataframe(df.tail(60))
+            st.stop()
+        df = saved_selection.bars
     try:
         report = validate_ohlcv(df, symbol=inputs.symbol, raise_on_error=False)
-    except OHLCVValidationError as exc:
-        st.error(f"Data quality failure: {exc}")
+    except OHLCVValidationError:
+        st.error("Data quality failure")
         st.stop()
 
+    if saved_history:
+        st.caption(
+            f"Showing saved history through {df.index[-1].date()}. No new observation will be recorded."
+        )
+        selection = saved_selection
+    else:
+        st.caption("Direct provider history, separate from saved close snapshots")
+        selection = resolve_direct_bars(df, inputs.symbol, load_grid())
+    if selection.reason or not report.ok:
+        st.warning(selection.reason or "Invalid prices. Technical analysis withheld.")
+        st.dataframe(df.tail(60))
+        st.stop()
+    df = selection.bars
     technical_df = add_technical_indicators(df)
     latest = technical_df.iloc[-1]
     signals = scan_technical_signals(df)
-    price_source = str(df.attrs.get("source") or provider.last_source or "unknown")
+    price_source = score_source(df)
     label = str(df.attrs.get("provider_label") or price_source)
-    warning = str(df.attrs.get("fallback_reason") or provider.last_warning or "")
+    if saved_history:
+        label = f"Saved history ({price_source})"
+    warning = (
+        "Provider fallback used" if df.attrs.get("fallback_reason") or provider.last_warning else ""
+    )
 
     try:
-        saved = save_signal_audit(inputs.symbol, df, signals, source=price_source)
-    except Exception as exc:  # noqa: BLE001
+        saved = (
+            0
+            if saved_history
+            else save_signal_audit(
+                inputs.symbol, technical_df, signals, source=price_source, count_repeat=False
+            )
+        )
+    except ValueError:
         saved = 0
-        log.exception("Could not save signal audit for {}: {}", inputs.symbol, exc)
+        st.warning(
+            "Revised signal evidence. Showing the current calculation. The first observation was preserved and this revision was not saved."
+        )
+    except Exception:  # noqa: BLE001
+        saved = 0
+        st.warning("Could not save this signal observation.")
+        log.warning("Could not save signal audit for {}: {}", inputs.symbol, "FAILED")
 
     return StockContext(
         inputs=inputs,

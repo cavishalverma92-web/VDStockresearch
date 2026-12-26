@@ -205,7 +205,7 @@ def test_refresh_records_provider_fallback_reason(engine) -> None:
 
     outcome = summary.outcomes[0]
     assert outcome.source == "yfinance"
-    assert "Token expired" in outcome.provider_fallback_reason
+    assert outcome.provider_fallback_reason == "PROVIDER_FALLBACK"
 
 
 def test_refresh_uses_overlap_window_on_second_run(engine) -> None:
@@ -297,18 +297,28 @@ def test_refresh_max_symbols_caps_universe(engine) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_refresh_syncs_splits_and_adjusts_indicators(engine) -> None:
+def test_refresh_syncs_splits_and_adjusts_indicators(engine, confirmed_sessions) -> None:
     """A 2:1 split mid-history should:
     - persist a row in ``corporate_actions`` (splits_upserted == 1)
     - leave ``price_daily`` rows as-traded (no in-place division)
     - feed the indicator computation a continuous, split-adjusted close so
       indicators are not corrupted by the discontinuity.
     """
-    router = _FakeRouter()
+
+    class SplitRouter(_FakeRouter):
+        def _candles(self, symbol, start, end):
+            frame = super()._candles(symbol, start, end)
+            frame.loc[
+                frame.index.date < split_date, ["open", "high", "low", "close", "adj_close"]
+            ] *= 2
+            return frame
+
+    router = SplitRouter()
     end = date(2026, 5, 1)
     # Split halfway through the fetched window — exact ex_date depends on the
     # business-day calendar, but anywhere mid-window is fine for this test.
     split_date = date(2026, 3, 16)
+    confirmed_sessions.actions["RELIANCE.NS"][split_date] = 2
 
     def fake_splits(_symbol: str) -> pd.DataFrame:
         return pd.DataFrame({"ex_date": [split_date], "ratio": [2.0]})
@@ -333,17 +343,15 @@ def test_refresh_syncs_splits_and_adjusts_indicators(engine) -> None:
         assert actions[0].action_type == "split"
         assert actions[0].value == 2.0
 
-        # price_daily must remain as-traded — the fake router emits a smooth
-        # ramp where consecutive closes differ by 0.5; if we had divided
-        # pre-split rows in place, we would see a jump there.
+        # The recorded price must retain the pre-split discontinuity.
         prices = (
             session.query(PriceDaily)
             .filter(PriceDaily.symbol == "RELIANCE.NS")
             .order_by(PriceDaily.trade_date)
             .all()
         )
-        diffs = [round(prices[i + 1].close - prices[i].close, 4) for i in range(len(prices) - 1)]
-        assert all(diff == 0.5 for diff in diffs), "price_daily should stay as-traded"
+        expected = router._candles("RELIANCE.NS", outcome.start_date, end)
+        assert [p.close for p in prices] == expected.close.tolist()
 
         # Indicator close in the snapshot table should reflect the
         # split-adjusted series. The most recent snapshot is post-split,
@@ -444,7 +452,6 @@ def test_refresh_persists_composite_score_for_latest_bar(engine) -> None:
         row = rows[0]
         assert row.source == "kite"
         assert row.score == outcome.composite_score
-        # Score is built with fundamentals=None, so the missing list must
         # surface that fact for the Data Trust panel.
         assert "fundamentals" in row.missing_data_json
 
@@ -496,8 +503,8 @@ def test_refresh_skips_composite_score_when_history_too_short(engine) -> None:
         assert session.query(CompositeScoreSnapshot).count() == 0
 
 
-def test_refresh_uses_persisted_fundamentals_in_composite(engine) -> None:
-    """When fundamentals are cached in the DB, composite scoring picks them up."""
+def test_refresh_withholds_unapproved_accounts(engine) -> None:
+    """Caching accounts alone cannot establish approval."""
     from stock_platform.data.repositories.fundamentals import (
         upsert_fundamentals_annual,
     )
@@ -550,10 +557,8 @@ def test_refresh_uses_persisted_fundamentals_in_composite(engine) -> None:
             .one()
         )
     # Fundamentals were available — they should NOT be in missing_data, and
-    # the fundamentals sub-score should reflect the real input (not the 50.0
-    # default when fundamentals are None).
-    assert '"fundamentals"' not in row.missing_data_json
-    assert row.fundamentals_score is not None
+    assert '"fundamentals"' in row.missing_data_json
+    assert row.fundamentals_score == 50  # Neutral missing-data placeholder only.
 
 
 def test_refresh_dry_run_does_not_persist_composite_score(engine) -> None:
@@ -572,3 +577,36 @@ def test_refresh_dry_run_does_not_persist_composite_score(engine) -> None:
     assert summary.outcomes[0].composite_score_saved is False
     with Session(engine) as session:
         assert session.query(CompositeScoreSnapshot).count() == 0
+
+
+@pytest.fixture(autouse=True)
+def confirmed_sessions(monkeypatch):
+    from stock_platform.analytics.session_bars import SessionGrid
+
+    days = tuple(pd.bdate_range(end="2026-05-01", periods=500, freq="B").date)
+    symbols = ["INFY.NS", "RELIANCE.NS", "A.NS", "B.NS"]
+    grid = SessionGrid(
+        days,
+        days[-1],
+        {s: {"kite": "raw", "yfinance": "raw"} for s in symbols},
+        {s: {} for s in symbols},
+        "kite",
+    )
+    monkeypatch.setattr("stock_platform.jobs.refresh_eod_candles.load_grid", lambda: grid)
+    return grid
+
+
+def test_unconfirmed_history_is_saved_without_indicators(engine, monkeypatch):
+    monkeypatch.setattr("stock_platform.jobs.refresh_eod_candles.load_grid", lambda: None)
+    result = refresh_eod_candles(
+        ["A.NS"],
+        engine=engine,
+        market_data_provider=_FakeRouter(),
+        splits_fetcher=None,
+        end_date=date(2026, 5, 1),
+    )
+    assert (
+        result.price_rows_upserted
+        and not result.technical_rows_upserted
+        and result.skipped_symbols == 1
+    )

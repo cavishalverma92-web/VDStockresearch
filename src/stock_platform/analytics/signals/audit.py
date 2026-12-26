@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 import pandas as pd
-from sqlalchemy import Engine, desc, inspect, select, text
+from sqlalchemy import Engine, desc, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -22,6 +22,7 @@ def save_signal_audit(
     *,
     source: str = "yfinance",
     engine: Engine | None = None,
+    count_repeat: bool = True,
 ) -> int:
     """Persist one audit row per signal result for the latest price bar."""
     if price_frame.empty or not signals:
@@ -34,62 +35,51 @@ def save_signal_audit(
     latest = technical_frame.iloc[-1]
     as_of = _index_to_date(technical_frame.index[-1])
 
+    saved = 0
     with get_session(active_engine) as session:
         for signal in signals:
-            existing = session.scalar(
-                select(SignalAudit).where(
-                    SignalAudit.symbol == symbol.upper(),
-                    SignalAudit.as_of_date == as_of,
-                    SignalAudit.signal_name == signal.name,
-                    SignalAudit.source == source,
+            fields = {
+                name: getattr(signal, name)
+                for name in (
+                    "active",
+                    "strength",
+                    "detail",
+                    "trigger_price",
+                    "entry_zone_low",
+                    "entry_zone_high",
+                    "stop_loss",
+                    "target_price",
+                    "risk_reward",
+                    "confidence",
                 )
+            }
+            fields.update(
+                {
+                    k: _optional_float(latest.get(k))
+                    for k in ("close", "rsi_14", "ema_20", "ema_50", "ema_200", "relative_volume")
+                }
             )
+            key = dict(
+                symbol=symbol.upper(), as_of_date=as_of, signal_name=signal.name, source=source
+            )
+            existing = session.scalar(select(SignalAudit).filter_by(**key))
             if existing is None:
-                session.add(
-                    SignalAudit(
-                        symbol=symbol.upper(),
-                        as_of_date=as_of,
-                        signal_name=signal.name,
-                        active=signal.active,
-                        strength=signal.strength,
-                        detail=signal.detail,
-                        trigger_price=signal.trigger_price,
-                        entry_zone_low=signal.entry_zone_low,
-                        entry_zone_high=signal.entry_zone_high,
-                        stop_loss=signal.stop_loss,
-                        target_price=signal.target_price,
-                        risk_reward=signal.risk_reward,
-                        confidence=signal.confidence,
-                        close=_optional_float(latest.get("close")),
-                        rsi_14=_optional_float(latest.get("rsi_14")),
-                        ema_20=_optional_float(latest.get("ema_20")),
-                        ema_50=_optional_float(latest.get("ema_50")),
-                        ema_200=_optional_float(latest.get("ema_200")),
-                        relative_volume=_optional_float(latest.get("relative_volume")),
-                        source=source,
-                        scan_count=1,
+                session.add(SignalAudit(**key, **fields, scan_count=1))
+                saved += 1
+            elif any(getattr(existing, k) != v for k, v in fields.items()):
+                # The unique key supports one observation. Never backdate a revised signal.
+                raise ValueError("Signal evidence differs from the first saved observation")
+            elif count_repeat:
+                # Explicit captures can count repeats without triggering the timestamp default.
+                session.execute(
+                    update(SignalAudit)
+                    .where(SignalAudit.id == existing.id)
+                    .values(
+                        scan_count=SignalAudit.scan_count + 1, updated_at=SignalAudit.updated_at
                     )
                 )
-                continue
-
-            existing.active = signal.active
-            existing.strength = signal.strength
-            existing.detail = signal.detail
-            existing.trigger_price = signal.trigger_price
-            existing.entry_zone_low = signal.entry_zone_low
-            existing.entry_zone_high = signal.entry_zone_high
-            existing.stop_loss = signal.stop_loss
-            existing.target_price = signal.target_price
-            existing.risk_reward = signal.risk_reward
-            existing.confidence = signal.confidence
-            existing.close = _optional_float(latest.get("close"))
-            existing.rsi_14 = _optional_float(latest.get("rsi_14"))
-            existing.ema_20 = _optional_float(latest.get("ema_20"))
-            existing.ema_50 = _optional_float(latest.get("ema_50"))
-            existing.ema_200 = _optional_float(latest.get("ema_200"))
-            existing.relative_volume = _optional_float(latest.get("relative_volume"))
-            existing.scan_count += 1
-    return len(signals)
+                saved += 1
+    return saved
 
 
 def fetch_recent_signal_audits(
@@ -116,7 +106,7 @@ def fetch_signal_event_export(
     symbol: str | None = None,
     *,
     active_only: bool = True,
-    limit: int = 1_000,
+    limit: int | None = None,
     engine: Engine | None = None,
 ) -> pd.DataFrame:
     """Return saved signal observations in a backtest-ready event table."""
@@ -133,7 +123,8 @@ def fetch_signal_event_export(
         statement = statement.where(SignalAudit.symbol == symbol.upper())
     if active_only:
         statement = statement.where(SignalAudit.active.is_(True))
-    statement = statement.limit(limit)
+    if limit is not None:
+        statement = statement.limit(limit)
 
     with Session(active_engine) as session:
         return signal_events_to_frame(list(session.scalars(statement).all()))
@@ -149,7 +140,7 @@ def audits_to_frame(rows: list[SignalAudit]) -> pd.DataFrame:
                 "scan_count": row.scan_count,
                 "as_of_date": row.as_of_date,
                 "symbol": row.symbol,
-                "signal": row.signal_name,
+                "signal": "Death Cross (bearish)" if row.strength == "bearish" else row.signal_name,
                 "status": "Active" if row.active else "Inactive",
                 "type": row.strength,
                 "close": row.close,
@@ -204,7 +195,7 @@ def signal_events_to_frame(rows: list[SignalAudit]) -> pd.DataFrame:
             {
                 "event_date": row.as_of_date,
                 "symbol": row.symbol,
-                "signal": row.signal_name,
+                "signal": "Death Cross (bearish)" if row.strength == "bearish" else row.signal_name,
                 "active": row.active,
                 "strength": row.strength,
                 "close": row.close,

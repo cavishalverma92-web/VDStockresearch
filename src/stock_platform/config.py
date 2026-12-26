@@ -11,12 +11,14 @@ files or env vars directly from feature code.
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import yaml
 from dotenv import load_dotenv
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # --------------------------------------------------------------------------- #
@@ -38,6 +40,19 @@ load_dotenv(ROOT_DIR / ".env")
 # --------------------------------------------------------------------------- #
 
 
+def is_csv_source(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(re.fullmatch(r"csv:[a-z][a-z0-9_-]{0,29}", value))
+        and re.sub(r"[-_]", "", value[4:])
+        not in {"tejhq", "nsemcp", "nse", "bhavcopy", "nsebhavcopy", "yfinance", "yahoo"}
+    )
+
+
+def private_source(value: str) -> bool:
+    return value == "upstox" or is_csv_source(value)
+
+
 class Settings(BaseSettings):
     """Typed environment settings. Override via .env."""
 
@@ -54,7 +69,37 @@ class Settings(BaseSettings):
 
     # Providers
     provider_price: str = "yfinance"
-    market_data_provider: str = "kite"
+    market_data_provider: str = "yfinance"  # Hosted demo only
+    eod_provider: str = "upstox"
+    upstox_analytics_token: SecretStr = SecretStr("")
+    eod_csv_rights_confirmed: bool = False
+
+    @property
+    def daily_source(self) -> str:
+        """Legacy MARKET_DATA_PROVIDER=kite must never opt a local user into login."""
+        if self.app_env.lower() == "production":
+            return "yfinance"
+        source = self.eod_provider.strip().lower()
+        if source in ("upstox", "kite") or is_csv_source(source):
+            return source
+        return "disabled"
+
+    @property
+    def daily_setup(self) -> str:
+        if (
+            self.daily_source == "upstox"
+            and not self.upstox_analytics_token.get_secret_value().strip()
+        ):
+            return "Upstox needs a private Analytics Token. You can also configure a licensed CSV."
+        if is_csv_source(self.daily_source):
+            if not self.eod_csv_rights_confirmed:
+                return "Confirm the supplier permits local storage, analysis and backtests."
+            if not (Path(self.raw_dir) / "private_eod.csv").is_file():
+                return "Add the authorized private_eod.csv file to your local raw directory."
+        if self.daily_source == "disabled":
+            return "Unknown EOD_PROVIDER. Check docs/DAILY_REFRESH.md."
+        return ""
+
     provider_fundamentals: str = "local_csv"
     fundamentals_csv_path: str = str(DATA_DIR / "sample/fundamentals_annual_sample.csv")
 

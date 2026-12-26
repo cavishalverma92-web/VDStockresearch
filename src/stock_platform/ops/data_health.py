@@ -122,6 +122,7 @@ class DataHealthReport:
     composite_score_coverage: CompositeScoreCoverage | None = None
     instrument_coverage: InstrumentCoverage | None = None
     index_membership_coverage: IndexMembershipCoverage | None = None
+    stale_total: int = 0
     stale_symbols: list[StaleSymbol] = field(default_factory=list)
 
 
@@ -151,7 +152,6 @@ def build_data_health_report(
             session,
             today=snapshot_today,
             threshold_days=stale_threshold_days,
-            limit=stale_symbol_limit,
         )
 
     return DataHealthReport(
@@ -164,7 +164,8 @@ def build_data_health_report(
         composite_score_coverage=composite_coverage,
         instrument_coverage=instrument_coverage,
         index_membership_coverage=index_membership_coverage,
-        stale_symbols=stale,
+        stale_symbols=stale[: max(1, stale_symbol_limit)],
+        stale_total=len(stale),
     )
 
 
@@ -360,15 +361,14 @@ def _stale_symbols(
     *,
     today: date,
     threshold_days: int,
-    limit: int,
 ) -> list[StaleSymbol]:
     cutoff = today.fromordinal(today.toordinal() - max(1, int(threshold_days)))
     rows = session.execute(
         select(PriceDaily.symbol, func.max(PriceDaily.trade_date).label("latest_date"))
         .group_by(PriceDaily.symbol)
+        .where(~PriceDaily.source.startswith("unconfirmed:"))
         .having(func.max(PriceDaily.trade_date) < cutoff)
         .order_by(func.max(PriceDaily.trade_date).asc())
-        .limit(max(1, int(limit)))
     ).all()
     return [
         StaleSymbol(

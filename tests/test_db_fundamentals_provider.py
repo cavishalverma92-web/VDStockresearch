@@ -88,3 +88,16 @@ def test_db_provider_falls_back_and_writes_through(engine) -> None:
 def test_db_provider_no_fallback_returns_empty(engine) -> None:
     provider = DbFundamentalsProvider(fallback=None, engine=engine)
     assert provider.get_annual_fundamentals("MISSING").empty
+
+
+def test_conflicting_period_withheld(engine):
+    with Session(engine) as session:
+        for source, value in (("a", 100), ("b", 200)):
+            upsert_fundamentals_annual(
+                session,
+                "A.NS",
+                pd.DataFrame([dict(fiscal_year=2025, revenue=value)]),
+                source=source,
+            )
+        session.commit()
+    assert DbFundamentalsProvider(engine=engine).get_annual_fundamentals("A.NS").empty

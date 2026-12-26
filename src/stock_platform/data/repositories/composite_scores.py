@@ -35,6 +35,7 @@ def upsert_composite_score(
     composite: CompositeScore,
     signals: Iterable[SignalResult] | None = None,
     source: str,
+    evidence: str | None = None,
 ) -> CompositeScoreUpsertSummary:
     """Insert or update one ``(symbol, as_of_date, source)`` composite-score row."""
     cleaned_symbol = str(symbol or "").strip().upper()
@@ -42,7 +43,9 @@ def upsert_composite_score(
         raise ValueError("symbol is required")
 
     active_signal_names = (
-        [s.name for s in signals if getattr(s, "active", False)] if signals else []
+        [s.name for s in signals if s.active and getattr(s, "strength", None) != "bearish"]
+        if signals
+        else []
     )
 
     sub = composite.sub_scores or {}
@@ -58,7 +61,9 @@ def upsert_composite_score(
         "macro_sector_score": _safe_float(sub.get("macro_sector")),
         "active_signal_count": len(active_signal_names),
         "active_signals_json": json.dumps(active_signal_names),
-        "reasons_json": json.dumps(list(composite.reasons or [])),
+        "reasons_json": json.dumps(
+            list(composite.reasons or []) + ([evidence] if evidence else [])
+        ),
         "risks_json": json.dumps(list(composite.risks or [])),
         "missing_data_json": json.dumps(list(composite.missing_data or [])),
         "source": source,

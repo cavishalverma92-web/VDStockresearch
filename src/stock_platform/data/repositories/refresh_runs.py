@@ -47,6 +47,7 @@ def complete_refresh_run(
     duration_seconds: float | None = None,
     scan_run_id: int | None = None,
     note: str | None = None,
+    source: str | None = None,
 ) -> None:
     """Mark a refresh run as completed/failed with the recorded counts."""
     values: dict[str, object] = {
@@ -62,6 +63,8 @@ def complete_refresh_run(
         "duration_seconds": duration_seconds,
         "scan_run_id": scan_run_id,
     }
+    if source is not None:
+        values["source"] = source
     if note is not None:
         values["note"] = note
 
