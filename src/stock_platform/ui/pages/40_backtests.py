@@ -17,6 +17,7 @@ from stock_platform.analytics.signals.audit import fetch_signal_event_export
 from stock_platform.data.repositories.price_daily import fetch_price_daily
 from stock_platform.db import get_engine, get_session
 from stock_platform.ops import build_data_health_report
+from stock_platform.ui.components.common import HOSTED_REVIEW_NOTE, is_hosted_demo_mode
 from stock_platform.ui.components.layout import render_page_shell
 
 render_page_shell(
@@ -30,13 +31,17 @@ holding_days = right.select_slider(
     "Trading sessions after signal", options=[5, 10, 20, 60], value=20
 )
 grid = load_grid()
-if grid is None:
+needs_review = grid is None and is_hosted_demo_mode()
+if needs_review:
+    st.info(HOSTED_REVIEW_NOTE)
+elif grid is None:
     st.warning("Outcomes unavailable without confirmed sessions, price basis and action history.")
 else:
     st.caption(f"Confirmed through {grid.final} IST • comparable saved closes only")
 membership_filter = st.checkbox(
     "Filter by Nifty 50 membership on signal date",
     value=False,
+    disabled=needs_review,
     help=(
         "Use the index_membership_history table so signals are tested only when the stock "
         "belonged to Nifty 50 on that signal date."
@@ -59,7 +64,7 @@ if membership_filter:
         "depends on importing archived index constituent files."
     )
 
-if st.button("Run backtest", type="primary"):
+if st.button("Run backtest", type="primary", disabled=needs_review):
     events = fetch_signal_event_export(symbol=scope_symbol, active_only=True)
     if events.empty:
         st.info("No active signal events saved yet. Open Stock Research for a few symbols first.")

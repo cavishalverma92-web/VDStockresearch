@@ -39,9 +39,8 @@ portfolio, holdings, positions, funds, margins, or automated trading features.
 6. Open the deployed URL and confirm the app loads.
 7. Check the Data Health and Strategy Scanner pages.
 
-The first hosted deployment starts with an empty SQLite database. On the free
-plan, that database is temporary. Run a fresh data refresh from the app after
-deploying, and expect those saved results to reset occasionally.
+The hosted deployment starts with an empty, temporary SQLite database.
+Keep the private database, reviewed session files and valuations local.
 
 ## Environment Variables
 
@@ -90,15 +89,27 @@ The Settings page includes a Kite market-data connection panel that checks
 whether the hosted app sees the required environment variables without showing
 their values.
 
-## Hosted Demo Refresh
+## Hosted demo checks
 
-On Render Free, Data Health shows a **Run 5-symbol demo refresh** button. It
-seeds the temporary hosted SQLite database with a small Nifty 50 sample using
-yfinance. This is useful for checking Market Today and Strategy Scanner online.
+Open **Data Health → Refresh prices → Check price availability** to test
+provider coverage without saving daily prices. A response only confirms that
+the provider returned rows. The public demo lacks the reviewed trading dates
+and corporate action history needed for scans, scores and backtests.
 
-The demo refresh does not use Kite, portfolio, holdings, funds, orders, or
-trading APIs. Because Render Free storage is temporary, the refreshed rows can
-reset after redeploys, restarts, or idle spin-down.
+Run these checks in a browser after each release. Python page tests and the
+health endpoint do not load the JavaScript used by individual controls.
+
+1. Open **Technical Screen** directly. Check both sliders and change **Batch
+   size**. Confirm the displayed range updates.
+2. Navigate to **Strategy Scanner** and repeat. Without reviewed data both
+   scan buttons should explain the limitation and stay disabled.
+3. Check that **Data Health** shows metric values and **Dry run only** stays
+   checked. Expand the unavailable universes table on **Technical Screen**
+   if present. Check for browser errors and missing controls.
+4. Confirm **Financial Research** keeps private valuations off the public site.
+
+Keep the Streamlit version in `requirements.txt` aligned with the browser
+checks. Repeat them in an existing browser profile when changing versions.
 
 ## Build And Start Commands
 

@@ -44,11 +44,10 @@ def apply_theme() -> None:
         [data-testid="stMain"] h1 {font-size:1.95rem;letter-spacing:-.04em;line-height:1.2;padding:.1rem 0 .25rem;color:var(--ink)}
         [data-testid="stMain"] h2 {font-size:1.3rem;letter-spacing:-.02em}
         [data-testid="stMain"] h3 {font-size:1.13rem;letter-spacing:-.015em;padding:.5rem 0 .2rem}
-        [data-testid="stCaptionContainer"] p,.sidebar-footer {color:var(--muted);font-size:.875rem;line-height:1.48}
+        [data-testid="stCaptionContainer"] p {color:var(--muted);font-size:.875rem;line-height:1.48}
         .desk-subtitle {color:var(--muted);font-size:.95rem;line-height:1.5;padding-top:.45rem}
         [data-testid="stCaptionContainer"] {opacity:1}
         [data-testid="stCaptionContainer"] p {color:#4d6275 !important}
-        .sidebar-footer {font-size:.79rem;padding:.6rem .3rem}
         [data-testid="stMetric"] {padding:.8rem 1rem;border:1px solid var(--border);border-radius:12px;background:#fff;height:100%}
         [data-testid="stMetricLabel"] p {font-size:.82rem;color:var(--muted)}
         [data-testid="stMetricValue"] > div {font-size:1.32rem;font-weight:650;white-space:normal;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
@@ -81,14 +80,9 @@ def apply_theme() -> None:
 
 def render_sidebar_footer() -> None:
     """Keep the research disclaimer visible in the sidebar."""
-    st.sidebar.markdown(
-        """
-        <div class="sidebar-footer">
-          <strong>Research aid only.</strong> Not investment advice, not a SEBI-registered
-          RA/RIA service. Verify source data before any decision.
-        </div>
-        """,
-        unsafe_allow_html=True,
+    st.sidebar.caption(
+        "**Research aid only.** This app does not offer investment advice or "
+        "SEBI-registered RA/RIA services. Verify source data before any decision."
     )
 
 

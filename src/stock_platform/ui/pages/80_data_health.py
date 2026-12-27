@@ -16,7 +16,11 @@ from stock_platform.db.models import FundamentalsAnnual, FundamentalsQuarterly
 from stock_platform.jobs.refresh_eod_candles import RefreshSummary, refresh_eod_candles
 from stock_platform.ops import build_data_health_report
 from stock_platform.ops.nse_verification import verify_saved
-from stock_platform.ui.components.common import is_hosted_demo_mode, render_hosted_demo_empty_state
+from stock_platform.ui.components.common import (
+    HOSTED_REVIEW_NOTE,
+    is_hosted_demo_mode,
+    render_hosted_demo_empty_state,
+)
 from stock_platform.ui.components.layout import render_page_shell
 
 render_page_shell(
@@ -40,7 +44,11 @@ def _batch_range(symbols: list[str], start_at: int, batch_size: int) -> tuple[li
 report = build_data_health_report()
 latest_run = report.recent_refresh_runs[0] if report.recent_refresh_runs else None
 
-if (
+grid = load_grid()
+preview_only = grid is None and is_hosted_demo_mode()
+if preview_only:
+    st.info(HOSTED_REVIEW_NOTE)
+elif (
     latest_run is None
     and report.price_coverage is not None
     and report.price_coverage.total_rows == 0
@@ -200,7 +208,7 @@ def _fundamentals_source_mix() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-if is_hosted_demo_mode():
+if is_hosted_demo_mode() and not preview_only:
     st.subheader("Hosted Demo Quick Start")
     st.caption(
         "Use this on Render Free to seed a small temporary database. It refreshes only the "
@@ -223,7 +231,6 @@ if is_hosted_demo_mode():
 
 settings = get_settings()
 private = private_source(settings.daily_source)
-grid = load_grid()
 labels = ["Overview", "Refresh prices", "Import accounts"]
 if settings.app_env.lower() != "production":
     labels.insert(1, "Verify with NSE")
@@ -346,6 +353,7 @@ with sections["Refresh prices"]:
                     dry_run = st.checkbox(
                         "Dry run only",
                         value=True,
+                        disabled=preview_only,
                         help="Fetch and validate data without writing rows to the database.",
                     )
                 with middle:
@@ -384,13 +392,18 @@ with sections["Refresh prices"]:
                     )
                     note = st.text_input("Run note", value="manual Streamlit refresh")
                 run_refresh = st.form_submit_button(
-                    "Run EOD Refresh",
+                    "Check price availability" if preview_only else "Run EOD Refresh",
                     disabled=bool(settings.daily_setup),
                     type="primary",
-                    help="Start with Dry run only. Uncheck dry run when the result looks sensible.",
+                    help=(
+                        "Check provider availability without saving prices."
+                        if preview_only
+                        else "Start with Dry run only. Uncheck dry run when the result looks sensible."
+                    ),
                 )
 
             if run_refresh:
+                dry_run = preview_only or dry_run
                 if refresh_universe_error:
                     st.warning(refresh_universe_error)
                 else:
@@ -404,7 +417,12 @@ with sections["Refresh prices"]:
                             f"Running large-universe batch {batch_from:,}-{batch_to:,}. "
                             "Keep dry run enabled until the provider/source mix looks sensible."
                         )
-                    with st.spinner("Refreshing saved market data. This can take a few minutes..."):
+                    message = (
+                        "Checking price availability..."
+                        if dry_run
+                        else "Refreshing saved market data..."
+                    )
+                    with st.spinner(message):
                         summary = refresh_eod_candles(
                             universe=batch_symbols,
                             initial_history_days=int(initial_history_days),
@@ -610,7 +628,9 @@ with sections["Overview"]:
 
     st.subheader("Index Membership History")
     membership = report.index_membership_coverage
-    if membership is None or membership.active_members == 0:
+    if preview_only and (membership is None or membership.active_members == 0):
+        st.caption("Historical Nifty 50 membership is unavailable in this demo.")
+    elif membership is None or membership.active_members == 0:
         st.warning(
             "No active Nifty 50 membership snapshot is recorded yet. Run "
             "`scripts\\refresh_index_membership.ps1 -Universe nifty_50`."

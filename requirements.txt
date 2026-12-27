@@ -5,7 +5,7 @@
 #   pip install --upgrade pip
 #   pip install -r requirements.txt
 #
-# Pin versions later once the stack is validated. For now, upper bounds only.
+# Check the hosted widgets in a browser before updating Streamlit.
 # ---------------------------------------------------------------------------
 
 # Core
@@ -22,7 +22,7 @@ numpy>=1.26,<3.0
 openpyxl>=3.1,<4.0
 
 # UI (MVP)
-streamlit>=1.34,<2.0
+streamlit==1.56.0
 plotly>=5.22,<6.0
 
 # Database (SQLite works out of the box; Postgres when ready)

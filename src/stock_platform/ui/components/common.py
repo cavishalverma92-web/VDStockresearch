@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from stock_platform.analytics.scanner import list_available_universes, load_universe
+from stock_platform.analytics.session_bars import load_grid
 from stock_platform.auth import save_kite_access_token
 from stock_platform.config import ROOT_DIR, get_settings, get_thresholds_config, get_universe_config
 
@@ -350,9 +351,24 @@ def is_hosted_demo_mode() -> bool:
     )
 
 
+HOSTED_REVIEW_NOTE = (
+    "This public demo has no verified trading calendar or corporate action history. "
+    "You can check price availability in Data Health. Saving prices, running scans and "
+    "backtesting require the reviewed data in the private app."
+)
+
+
+def hosted_demo_requires_review() -> bool:
+    """A provider response alone cannot establish a verified closing session."""
+    return is_hosted_demo_mode() and load_grid() is None
+
+
 def render_hosted_demo_empty_state(*, page: str, show_data_health_link: bool = True) -> None:
     """Render a compact empty-state note for the Render free demo."""
     if not is_hosted_demo_mode():
+        return
+    if hosted_demo_requires_review():
+        st.info(HOSTED_REVIEW_NOTE)
         return
 
     st.info(

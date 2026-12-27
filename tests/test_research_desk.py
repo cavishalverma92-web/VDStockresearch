@@ -71,6 +71,33 @@ def test_missing_source_blocks_refresh_and_save(desk):
     assert buttons["Preview five stocks"] and buttons["Save reviewed batch"]
 
 
+@pytest.mark.parametrize(
+    ("name", "action"),
+    [
+        ("20_top_opportunities", "Run universe scan"),
+        ("25_strategy_scanner", "Scan saved EOD data"),
+        ("40_backtests", "Run backtest"),
+        ("80_data_health", "Check price availability"),
+    ],
+)
+def test_hosted_demo_without_reviewed_sessions(desk, monkeypatch, name, action):
+    monkeypatch.setattr(config.get_settings(), "app_env", "production")
+    with patch("stock_platform.ui.components.common.is_hosted_demo_mode", return_value=True):
+        app = desk(name)
+    assert sum("no verified trading calendar" in i.value for i in app.info) == 1
+    assert not app.error
+    buttons = {b.label: b.disabled for b in app.button}
+    if name == "80_data_health":
+        assert not buttons[action] and "Run 5-symbol demo refresh" not in buttons
+        assert not any(".ps1" in item.value for item in app.warning)
+        dry_run = next(b for b in app.checkbox if b.label == "Dry run only")
+        assert dry_run.disabled and dry_run.value
+    else:
+        assert buttons[action]
+        if name != "40_backtests":
+            assert len(app.slider) == 2 and app.number_input[0].label == "Batch size"
+
+
 def test_save_requires_confirmation_and_id(desk, tmp_path):
     (tmp_path / "private_eod.csv").write_text("synthetic")
     with (

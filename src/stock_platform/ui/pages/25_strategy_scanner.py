@@ -30,6 +30,8 @@ from stock_platform.config import get_settings
 from stock_platform.data.repositories import fetch_price_daily
 from stock_platform.db import get_session
 from stock_platform.ui.components.common import (
+    HOSTED_REVIEW_NOTE,
+    hosted_demo_requires_review,
     render_hosted_demo_empty_state,
     research_pick_button,
     universe_label,
@@ -228,9 +230,11 @@ render_page_shell(
     "Strategy Scanner",
     "Search saved daily prices for historical setups. Confidence measures a rule match, not the probability of a gain.",
 )
-st.caption(
-    "Check the saved dates in Data Health first. A scan saves its results locally and does not place orders."
-)
+needs_review = hosted_demo_requires_review()
+if not needs_review:
+    st.caption(
+        "Check the saved dates in Data Health first. A scan saves its results locally and does not place orders."
+    )
 universes = list_available_universes()
 if not universes:
     st.warning("No universes configured. Add lists to config/universes.yaml.")
@@ -286,8 +290,8 @@ if large_universe:
             disabled=not symbols,
             key="strategy_scanner_batch_start",
         )
-    with hint_col:
-        st.warning(
+    if not needs_review:
+        hint_col.warning(
             "Large universe mode scans saved EOD data in batches. Refresh the same batch in "
             "Data Health first, then scan here."
         )
@@ -298,7 +302,11 @@ st.caption(
     f"Current batch: {batch_from:,}-{batch_to:,} ({len(scan_symbols):,} symbol(s))."
 )
 
-run_scan = st.button("Scan saved EOD data", type="primary", disabled=not scan_symbols)
+if needs_review:
+    st.info(HOSTED_REVIEW_NOTE)
+run_scan = st.button(
+    "Scan saved EOD data", type="primary", disabled=not scan_symbols or needs_review
+)
 if run_scan:
     with st.spinner("Scanning saved OHLCV strategy setups..."):
         summary = scan_persisted_strategy_universe(
@@ -323,6 +331,8 @@ if run_scan:
 latest_run = fetch_latest_strategy_scan(universe)
 
 if latest_run is None:
+    if needs_review:
+        st.stop()
     render_hosted_demo_empty_state(page="Strategy Scanner")
     st.info(
         "Run a scan to see EMA stack, RSI momentum, and EMA pullback setups from "

@@ -14,7 +14,12 @@ from stock_platform.analytics.scanner import (
     scan_results_to_frame,
     scan_universe,
 )
-from stock_platform.ui.components.common import research_pick_button, universe_label
+from stock_platform.ui.components.common import (
+    HOSTED_REVIEW_NOTE,
+    hosted_demo_requires_review,
+    research_pick_button,
+    universe_label,
+)
 from stock_platform.ui.components.layout import render_page_shell
 
 
@@ -170,7 +175,10 @@ if last_scan and last_scan.get("universe") == universe:
         f"{last_scan['matched']} matched filters"
     )
 
-if st.button("Run universe scan", type="primary", disabled=not scan_tickers):
+needs_review = hosted_demo_requires_review()
+if needs_review:
+    st.info(HOSTED_REVIEW_NOTE)
+if st.button("Run universe scan", type="primary", disabled=not scan_tickers or needs_review):
     progress = st.progress(0.0, text=f"Scanning 0/{len(scan_tickers)} symbols...")
 
     def _on_progress(done: int, total: int, sym: str) -> None:
