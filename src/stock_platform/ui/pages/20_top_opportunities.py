@@ -100,14 +100,17 @@ if unavailable_universes:
             "CSV-backed universes such as All NSE Listed require local files that are not "
             "included in the hosted Render demo. Use bundled watchlists such as Nifty 50 first."
         )
-        st.dataframe(
-            [
-                {"universe": universe_label(name), "reason": reason}
-                for name, reason in unavailable_universes.items()
-            ],
-            width="stretch",
-            hide_index=True,
-        )
+        if hosted_demo_requires_review():
+            st.write(", ".join(universe_label(name) for name in unavailable_universes))
+        else:
+            st.dataframe(
+                [
+                    {"universe": universe_label(name), "reason": reason}
+                    for name, reason in unavailable_universes.items()
+                ],
+                width="stretch",
+                hide_index=True,
+            )
 
 default_universe = (
     "nifty_50" if "nifty_50" in loadable_universes else next(iter(loadable_universes))

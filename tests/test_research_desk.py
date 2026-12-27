@@ -4,6 +4,7 @@ from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
@@ -96,6 +97,56 @@ def test_hosted_demo_without_reviewed_sessions(desk, monkeypatch, name, action):
         assert buttons[action]
         if name != "40_backtests":
             assert len(app.slider) == 2 and app.number_input[0].label == "Batch size"
+
+
+def test_demo_availability_check_is_read_only_and_reports_partial_results(desk, monkeypatch):
+    monkeypatch.setattr(config.get_settings(), "app_env", "production")
+    with (
+        patch("stock_platform.ui.components.common.is_hosted_demo_mode", return_value=True),
+        patch("stock_platform.jobs.refresh_eod_candles.refresh_eod_candles") as refresh,
+    ):
+        refresh.return_value = SimpleNamespace(
+            dry_run=True,
+            requested_symbols=2,
+            outcomes=[
+                SimpleNamespace(symbol="A.NS", fetched_rows=18, error=None),
+                SimpleNamespace(symbol="B.NS", fetched_rows=0, error="provider returned no rows"),
+            ],
+        )
+        app = desk("80_data_health")
+        next(b for b in app.button if b.label == "Check price availability").click().run()
+        assert not app.exception
+        assert refresh.call_args.kwargs["dry_run"] is True
+        assert refresh.call_args.kwargs["initial_history_days"] == 30
+        assert any("1 of 2 stocks" in item.value for item in app.info)
+        assert app.table[0].value.loc["B.NS", "Result"] == "No rows returned"
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_demo_stock_preview_never_generates_signals(desk, monkeypatch, success):
+    monkeypatch.setattr(config.get_settings(), "app_env", "production")
+    with (
+        patch("stock_platform.ui.components.common.is_hosted_demo_mode", return_value=True),
+        patch("stock_platform.ui.components.stock_context.MarketDataProvider") as provider,
+        patch("stock_platform.ui.components.stock_context.save_signal_audit") as save,
+    ):
+        fetch = provider.return_value.get_ohlcv
+        if success:
+            fetch.return_value = pd.DataFrame(
+                {"open": 10, "close": 10, "high": 11, "low": 9, "adj_close": 10, "volume": 100},
+                index=pd.bdate_range(end=date.today(), periods=15),
+            )
+        else:
+            fetch.side_effect = RuntimeError("YAHOO_INVALID_BAR")
+        app = desk("10_stock_research")
+        assert (fetch.call_args.kwargs["end"] - fetch.call_args.kwargs["start"]).days == 30
+        assert any("Signals need verified" in item.value for item in app.info)
+        if success:
+            assert any("Provider preview only" in item.value for item in app.info)
+            assert len(app.table[0].value) == 15
+        else:
+            assert any("No usable price history" in item.value for item in app.warning)
+        save.assert_not_called()
 
 
 def test_save_requires_confirmation_and_id(desk, tmp_path):

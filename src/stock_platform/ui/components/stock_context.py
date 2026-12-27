@@ -10,7 +10,8 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
-from stock_platform.analytics.session_bars import load_grid, resolve_bars, score_source
+from stock_platform.analytics import session_bars
+from stock_platform.analytics.session_bars import resolve_bars, score_source
 from stock_platform.analytics.signals import scan_technical_signals
 from stock_platform.analytics.signals.audit import save_signal_audit
 from stock_platform.analytics.technicals import add_technical_indicators
@@ -22,13 +23,20 @@ from stock_platform.data.validators import OHLCVValidationError, validate_ohlcv
 from stock_platform.data.validators.ohlcv_validator import ValidationReport
 from stock_platform.db import get_session
 from stock_platform.ui.components.common import (
+    DEMO_HISTORY_DAYS,
     desk_link,
+    hosted_demo_requires_review,
     normalize_user_symbol,
     research_universe_options,
 )
 from stock_platform.utils.logging import get_logger
 
 log = get_logger(__name__)
+
+
+def load_grid() -> session_bars.SessionGrid | None:
+    """Resolve the current evidence reader when a page runs, including on reruns."""
+    return session_bars.load_grid()
 
 
 @dataclass(frozen=True)
@@ -84,9 +92,12 @@ def render_stock_inputs() -> StockInputs:
         st.caption(note)
     st.session_state["research_symbol"] = symbol
     today = date.today()
+    history_days = DEMO_HISTORY_DAYS if hosted_demo_requires_review() else 5 * 365
     with controls.popover("Dates & sizing", icon=":material/tune:", width="stretch"):
         start = st.date_input(
-            "Start date", value=today - timedelta(days=5 * 365), max_value=today - timedelta(days=1)
+            "Start date",
+            value=today - timedelta(days=history_days),
+            max_value=today - timedelta(days=1),
         )
         end = st.date_input(
             "End date", value=today, min_value=start + timedelta(days=1), max_value=today
@@ -126,7 +137,12 @@ def load_stock_context(inputs: StockInputs) -> StockContext:
                 st.stop()
             saved_history = True
         except RuntimeError as exc:
-            if str(exc) == "YAHOO_MISSING_CONFIRMED_CLOSE":
+            if hosted_demo_requires_review():
+                st.warning(
+                    f"No usable price history for **{inputs.symbol}** in this range. "
+                    "Try a shorter period under Dates & sizing or check availability in Data Health."
+                )
+            elif str(exc) == "YAHOO_MISSING_CONFIRMED_CLOSE":
                 st.error(
                     "No price data for the confirmed close. The Yahoo reply ended early or lacked a complete bar."
                 )
@@ -168,6 +184,16 @@ def load_stock_context(inputs: StockInputs) -> StockContext:
         st.caption("Direct provider history, separate from saved close snapshots")
         selection = resolve_direct_bars(df, inputs.symbol, load_grid())
     if selection.reason or not report.ok:
+        if report.ok and hosted_demo_requires_review():
+            st.info(
+                "Provider preview only. The public demo cannot verify final closing prices "
+                "or corporate actions, so the chart and signals are unavailable."
+            )
+            preview = df.tail(60)[["open", "high", "low", "close", "volume"]].copy()
+            preview.index = preview.index.strftime("%d %b %Y")
+            st.caption(f"{inputs.symbol} · yfinance · Last {len(preview)} rows · Prices in INR")
+            st.table(preview.rename_axis("Date").rename(columns=str.title))
+            st.stop()
         st.warning(selection.reason or "Invalid prices. Technical analysis withheld.")
         st.dataframe(df.tail(60))
         st.stop()

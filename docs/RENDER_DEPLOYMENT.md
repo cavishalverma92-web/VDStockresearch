@@ -92,7 +92,8 @@ their values.
 ## Hosted demo checks
 
 Open **Data Health → Refresh prices → Check price availability** to test
-provider coverage without saving daily prices. A response only confirms that
+provider coverage without saving daily prices. The default window here and
+in Stock Research is 30 calendar days. A response only confirms that
 the provider returned rows. The public demo lacks the reviewed trading dates
 and corporate action history needed for scans, scores and backtests.
 
@@ -104,8 +105,8 @@ health endpoint do not load the JavaScript used by individual controls.
 2. Navigate to **Strategy Scanner** and repeat. Without reviewed data both
    scan buttons should explain the limitation and stay disabled.
 3. Check that **Data Health** shows metric values and **Dry run only** stays
-   checked. Expand the unavailable universes table on **Technical Screen**
-   if present. Check for browser errors and missing controls.
+   checked. Check that the availability results list each requested stock
+   and show when no usable history was returned. Check for browser errors.
 4. Confirm **Financial Research** keeps private valuations off the public site.
 
 Keep the Streamlit version in `requirements.txt` aligned with the browser

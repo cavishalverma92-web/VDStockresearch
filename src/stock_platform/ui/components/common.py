@@ -9,8 +9,8 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from stock_platform.analytics import session_bars
 from stock_platform.analytics.scanner import list_available_universes, load_universe
-from stock_platform.analytics.session_bars import load_grid
 from stock_platform.auth import save_kite_access_token
 from stock_platform.config import ROOT_DIR, get_settings, get_thresholds_config, get_universe_config
 
@@ -351,6 +351,7 @@ def is_hosted_demo_mode() -> bool:
     )
 
 
+DEMO_HISTORY_DAYS = 30
 HOSTED_REVIEW_NOTE = (
     "This public demo has no verified trading calendar or corporate action history. "
     "You can check price availability in Data Health. Saving prices, running scans and "
@@ -360,7 +361,7 @@ HOSTED_REVIEW_NOTE = (
 
 def hosted_demo_requires_review() -> bool:
     """A provider response alone cannot establish a verified closing session."""
-    return is_hosted_demo_mode() and load_grid() is None
+    return is_hosted_demo_mode() and session_bars.load_grid() is None
 
 
 def render_hosted_demo_empty_state(*, page: str, show_data_health_link: bool = True) -> None:

@@ -17,6 +17,7 @@ from stock_platform.ui.components.common import (
     format_currency,
     format_number,
     help_text,
+    hosted_demo_requires_review,
     position_size,
     render_sparkline,
     risk_per_share,
@@ -70,6 +71,12 @@ with accounts:
                 if frame.source.nunique() != 1:
                     st.warning("Multiple sources. Reconcile before comparison.")
                 st.dataframe(frame, hide_index=True)
+if hosted_demo_requires_review():
+    with tab_tech:
+        st.info(
+            "Signals need verified closing prices and corporate actions. "
+            "This public demo can only show a provider preview under Price chart."
+        )
 with prices:
     ctx = load_stock_context(inputs)
     symbol = inputs.symbol

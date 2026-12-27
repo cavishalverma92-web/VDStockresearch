@@ -208,6 +208,9 @@ def render_brief(symbol):
         st.caption(
             "This is a suggested review test. The financial review does not automatically decide whether the thesis holds."
         )
+    if get_settings().app_env.lower() == "production":
+        st.caption("Keep your personal thesis and watchlist notes in the private local app.")
+        return
     notes = _saved_notes(symbol)
     if notes:
         with st.expander("Your saved thesis and review notes"):

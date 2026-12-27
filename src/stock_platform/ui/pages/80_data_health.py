@@ -17,6 +17,7 @@ from stock_platform.jobs.refresh_eod_candles import RefreshSummary, refresh_eod_
 from stock_platform.ops import build_data_health_report
 from stock_platform.ops.nse_verification import verify_saved
 from stock_platform.ui.components.common import (
+    DEMO_HISTORY_DAYS,
     HOSTED_REVIEW_NOTE,
     is_hosted_demo_mode,
     render_hosted_demo_empty_state,
@@ -82,6 +83,34 @@ def _summary_frame(summary: RefreshSummary) -> pd.DataFrame:
 
 
 def _render_refresh_summary(summary: RefreshSummary) -> None:
+    if preview_only and summary.dry_run:
+        available = sum(o.fetched_rows > 0 and not o.error for o in summary.outcomes)
+        st.info(
+            f"Provider returned usable rows for {available} of {summary.requested_symbols} stocks. "
+            "No prices saved or scores calculated. Final closes remain unverified."
+        )
+        if available < summary.requested_symbols:
+            st.warning(
+                "Some requests returned no usable history. Check the symbols, "
+                "try a shorter period or retry later."
+            )
+        if summary.outcomes:
+            rows = []
+            for outcome in summary.outcomes:
+                result = "Available for preview"
+                if outcome.error == "provider returned no rows":
+                    result = "No rows returned"
+                elif outcome.error or not outcome.fetched_rows:
+                    result = "Unavailable or failed checks"
+                rows.append(
+                    {
+                        "Stock": outcome.symbol,
+                        "Rows checked": outcome.fetched_rows,
+                        "Result": result,
+                    }
+                )
+            st.table(pd.DataFrame(rows).set_index("Stock"))
+        return
     evidence = load_grid()
     if not summary.dry_run:
         st.caption(
@@ -375,10 +404,10 @@ with sections["Refresh prices"]:
                         disabled=not refresh_symbols,
                     )
                     initial_history_days = st.number_input(
-                        "Initial backfill days",
+                        "Days to check" if preview_only else "Initial backfill days",
                         min_value=30,
                         max_value=3650,
-                        value=365 * 5,
+                        value=DEMO_HISTORY_DAYS if preview_only else 365 * 5,
                         step=30,
                     )
                 with right:
